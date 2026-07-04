@@ -56,10 +56,11 @@ Source/                  Destination/
 - **Scan & pick extensions** — click "Scanează sursa" to list every extension actually found in the source (with a file count for each) as clickable chips, instead of typing extensions by hand and risking a typo
 - **Filter by extension** — include only specific extensions or exclude others (e.g. `tmp log`); the chips above fill this in for you, but it stays editable as plain text too
 - **Delete small files** — configurable size threshold (e.g. under 50 KB), with optional backup
-- **Duplicate detection** — via MD5 hash, skips identical files
+- **Duplicate detection** — by file content (BLAKE2 hash); only files with matching sizes are hashed, so large collections scan fast
 - **Filename conflict resolution** — automatically appends a suffix if the file already exists
-- **Dry-run mode** — full simulation with no actual changes made
-- **Live progress bar** — real-time updates as files are processed
+- **Dry-run mode** — full simulation with no actual changes made, including conflict-suffix previews
+- **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
+- **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
 - **Interactive report** — filterable and sortable table of all operations performed
 - **Zero dependencies** — uses only the Python standard library
 
@@ -83,7 +84,8 @@ cd fileflow
 python3 fileflow.py
 ```
 
-Your browser opens automatically at `http://127.0.0.1:7491`.
+Your browser opens automatically at `http://127.0.0.1:7491` (if that port is
+taken, FileFlow tries the next free one up to 7500 and prints the URL).
 
 ### Linux — clean terminal output (suppress GPU/browser noise)
 
@@ -99,16 +101,17 @@ Press `Ctrl+C` in the terminal.
 
 ## How it works
 
-FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes four endpoints:
+FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes five endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | Serves the web interface |
-| `/scaneaza` | GET | Scans the source folder and returns a count of files per extension (requires token) |
+| `/scaneaza` | GET | Scans the source folder and returns a count of files per extension plus the number of unreadable folders (requires token) |
 | `/start` | POST | Receives config and starts organizing in a background thread (requires token) |
+| `/stop` | POST | Requests cancellation of the running job (requires token) |
 | `/progress` | GET | Returns current state (progress + result) |
 
-The UI polls `/progress` every 400ms until the job is complete. State-changing requests (`/start`, `/scaneaza`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them.
+The UI polls `/progress` every 400ms until the job is complete. State-changing requests (`/start`, `/stop`, `/scaneaza`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
 
 If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the EXIF `DateTimeOriginal` tag for more accurate photo dates; otherwise it falls back to file timestamps. This is an optional enhancement — the core tool still has zero required dependencies.
 

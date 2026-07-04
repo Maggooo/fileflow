@@ -7,7 +7,7 @@ Ruleaza: python3 fileflow.py
 import os, shutil, hashlib, json, threading, webbrowser, secrets
 from datetime import datetime
 from collections import Counter
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 try:
@@ -27,52 +27,65 @@ TOKEN            = secrets.token_hex(16)
 # ─────────────────────────────────────────────────────────────
 
 def hash_fisier(cale, bloc=65536):
-    h = hashlib.md5()
+    h = hashlib.blake2b(digest_size=32)
     with open(cale, 'rb') as f:
         while chunk := f.read(bloc):
             h.update(chunk)
     return h.hexdigest()
 
+# Doar formatele care pot contine EXIF — evita Image.open pe video/arhive mari
+EXTENSII_EXIF = {"jpg", "jpeg", "tif", "tiff", "png", "webp", "heic", "heif"}
+
 def data_exif(cale):
     if not PIL_DISPONIBIL:
         return None
     try:
-        img = Image.open(cale)
-        exif = img.getexif()
-        if exif:
-            for tag, val in exif.items():
-                if TAGS.get(tag) == "DateTimeOriginal":
-                    return datetime.strptime(val, "%Y:%m:%d %H:%M:%S")
+        with Image.open(cale) as img:
+            exif = img.getexif()
+            if exif:
+                for tag, val in exif.items():
+                    if TAGS.get(tag) == "DateTimeOriginal":
+                        return datetime.strptime(val, "%Y:%m:%d %H:%M:%S")
     except Exception:
         pass
     return None
 
 def obtine_data_creare(cale):
     # 1. EXIF DateTimeOriginal (cel mai precis pentru poze)
-    d = data_exif(cale)
-    if d:
-        return d
+    ext = os.path.splitext(cale)[1].lower().lstrip('.')
+    if ext in EXTENSII_EXIF:
+        d = data_exif(cale)
+        if d:
+            return d
     # 2. Fallback pe data fisierului
     s = os.stat(cale)
     if hasattr(s, "st_birthtime"):
         return datetime.fromtimestamp(s.st_birthtime)
     return datetime.fromtimestamp(s.st_mtime)
 
-def rezolva_conflict(cale):
-    if not os.path.exists(cale): return cale
+def rezolva_conflict(cale, ocupate=None):
+    # `ocupate` = destinatii deja planificate in aceeasi rulare; in dry-run
+    # nimic nu se scrie pe disc, deci doar asa conflictele raman vizibile.
+    ocupate = ocupate or set()
+    if not os.path.exists(cale) and cale not in ocupate: return cale
     baza, ext = os.path.splitext(cale)
     i = 1
-    while os.path.exists(f"{baza}_{i}{ext}"): i += 1
+    while os.path.exists(f"{baza}_{i}{ext}") or f"{baza}_{i}{ext}" in ocupate: i += 1
     return f"{baza}_{i}{ext}"
 
 def colecteaza_fisiere(src):
     out = []
-    for r, _, fs in os.walk(src):
+    inaccesibile = 0
+    def _eroare_acces(_e):
+        nonlocal inaccesibile
+        inaccesibile += 1
+    for r, dirs, fs in os.walk(src, onerror=_eroare_acces):
+        dirs[:] = [d for d in dirs if d != FOLDER_BACKUP]
         for f in fs:
             out.append(os.path.join(r, f))
-    return out
+    return out, inaccesibile
 
-def organizeaza(cfg, progress_cb):
+def organizeaza(cfg, progress_cb, stop_event=None):
     src     = cfg["sursa"]
     dest    = cfg["destinatie"]
     metoda  = cfg["metoda"]
@@ -87,11 +100,20 @@ def organizeaza(cfg, progress_cb):
     omit_dup       = cfg.get("omit_duplicate", False)
     mod_organizare = cfg.get("mod_organizare", "ext")
 
-    fisiere = colecteaza_fisiere(src)
+    fisiere, dir_inaccesibile = colecteaza_fisiere(src)
     total   = len(fisiere)
     log     = []
     hashuri = {}
+    ocupate = set()
+    oprit   = False
     stats   = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0}
+
+    # Doar fisierele cu marime comuna pot fi duplicate — restul nu se hash-uiesc
+    marimi = Counter()
+    if omit_dup:
+        for c in fisiere:
+            try:    marimi[os.path.getsize(c)] += 1
+            except OSError: pass
 
     def inregistreaza(entry, status, stat_key, **kw):
         entry.update(status=status, **kw)
@@ -99,11 +121,15 @@ def organizeaza(cfg, progress_cb):
         if stat_key: stats[stat_key] += 1
 
     for idx, cale in enumerate(fisiere):
+        if stop_event is not None and stop_event.is_set():
+            oprit = True
+            break
         nume      = os.path.basename(cale)
         ext_bruta = os.path.splitext(nume)[1].lower().lstrip('.')
         ext_grup  = ext_bruta or "fara_extensie"
-        try:    marime_kb = os.path.getsize(cale) / 1024
-        except Exception: marime_kb = 0
+        try:    marime_b = os.path.getsize(cale)
+        except Exception: marime_b = 0
+        marime_kb  = marime_b / 1024
         marime_str = f"{marime_kb:.1f} KB"
         entry = {"fisier": nume, "dest": "", "marime": marime_str, "motiv": "", "status": ""}
         h = None
@@ -136,8 +162,8 @@ def organizeaza(cfg, progress_cb):
             inregistreaza(entry, status, "sters", motiv=f"< {limita_kb} KB")
             continue
 
-        # 3. Duplicate
-        if omit_dup:
+        # 3. Duplicate (hash doar daca alt fisier are exact aceeasi marime)
+        if omit_dup and marimi[marime_b] > 1:
             try:
                 h = hash_fisier(cale)
                 if h in hashuri:
@@ -155,7 +181,8 @@ def organizeaza(cfg, progress_cb):
         else:
             data     = obtine_data_creare(cale)
             folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
-        cale_dest  = rezolva_conflict(os.path.join(folder_d, nume))
+        cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
+        ocupate.add(cale_dest)
         dest_rel   = os.path.relpath(cale_dest, dest)
 
         # 5. Copiere / Mutare
@@ -168,26 +195,60 @@ def organizeaza(cfg, progress_cb):
             status = "dry-run" if dry_run else actiune.lower()
             inregistreaza(entry, status, "procesat", dest=dest_rel)
         except Exception as e:
+            # Originalul n-a ajuns in destinatie — nu-l lasa sa "acopere"
+            # fisierele identice care urmeaza
+            if omit_dup and h is not None and hashuri.get(h) == cale:
+                del hashuri[h]
             inregistreaza(entry, "eroare", "erori", motiv=str(e))
 
-    # Curatare directoare goale
-    if metoda == "m" and not dry_run:
+    # Curatare directoare goale (nu si dupa oprire manuala)
+    if metoda == "m" and not dry_run and not oprit:
         for r, _, _ in os.walk(src, topdown=False):
             if r == src: continue
             try: os.rmdir(r)
             except OSError: pass
 
-    return {"log": log, "stats": stats, "actiune": actiune, "dry_run": dry_run}
+    return {"log": log, "stats": stats, "actiune": actiune, "dry_run": dry_run,
+            "oprit": oprit, "dir_inaccesibile": dir_inaccesibile}
+
+def valideaza_cfg(cfg):
+    """Normalizeaza cfg in-place; intoarce un mesaj de eroare sau None."""
+    sursa = str(cfg.get("sursa", ""))
+    dest  = str(cfg.get("destinatie", ""))
+    if not os.path.isdir(sursa):
+        return f'Sursa nu exista: {sursa}'
+    if not dest:
+        return 'Destinatia este obligatorie'
+    abs_sursa, abs_dest = os.path.abspath(sursa), os.path.abspath(dest)
+    if abs_dest == abs_sursa or abs_dest.startswith(abs_sursa + os.sep):
+        return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
+    if cfg.get("metoda") not in ("c", "m"):
+        return 'Metoda invalida (asteptat "c" sau "m")'
+    if cfg.get("mod_organizare", "ext") not in ("ext", "structura"):
+        return 'Mod de organizare invalid'
+    try:
+        cfg["limita_kb"] = float(cfg.get("limita_kb", LIMITA_MARIME_KB))
+    except (TypeError, ValueError):
+        return 'limita_kb trebuie sa fie un numar'
+    cfg["sursa"], cfg["destinatie"] = sursa, dest
+    cfg["ext_include"] = str(cfg.get("ext_include", ""))
+    cfg["ext_exclude"] = str(cfg.get("ext_exclude", ""))
+    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate"):
+        cfg[k] = bool(cfg.get(k, False))
+    return None
 
 # ─────────────────────────────────────────────────────────────
 #  STATE GLOBAL
 # ─────────────────────────────────────────────────────────────
 
 state = {
-    "running":  False,
-    "progress": {"current": 0, "total": 0, "fisier": ""},
-    "result":   None,
+    "running":    False,
+    "progress":   {"current": 0, "total": 0, "fisier": ""},
+    "result":     None,
+    "stop_event": None,
 }
+# Serverul e multi-threaded — lock-ul previne doua /start simultane
+state_lock = threading.Lock()
 
 # ─────────────────────────────────────────────────────────────
 #  INTERFATA HTML
@@ -200,9 +261,9 @@ HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Organizator Fișiere</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Syne:wght@400;600;800&display=swap');
-
   :root {
+    --font-ui:   system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    --font-mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
     --bg:      #0f0f13;
     --surface: #17171e;
     --border:  #2a2a36;
@@ -218,7 +279,7 @@ HTML = r"""<!DOCTYPE html>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
   body {
-    font-family: 'Syne', sans-serif;
+    font-family: var(--font-ui);
     background: var(--bg);
     color: var(--text);
     min-height: 100vh;
@@ -235,10 +296,10 @@ HTML = r"""<!DOCTYPE html>
   .wrap { max-width: 860px; margin: 0 auto; padding: 40px 24px; position: relative; z-index: 1; }
 
   header { margin-bottom: 44px; }
-  .logo { font-size: 11px; font-family: 'DM Mono', monospace; color: var(--accent); letter-spacing: 3px; text-transform: uppercase; margin-bottom: 10px; }
+  .logo { font-size: 11px; font-family: var(--font-mono); color: var(--accent); letter-spacing: 3px; text-transform: uppercase; margin-bottom: 10px; }
   h1 { font-size: clamp(26px, 5vw, 44px); font-weight: 800; line-height: 1.1; }
   h1 span { color: var(--accent); }
-  .subtitle { color: var(--muted); font-size: 13px; margin-top: 6px; font-family: 'DM Mono', monospace; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 6px; font-family: var(--font-mono); }
 
   .card {
     background: var(--surface);
@@ -248,7 +309,7 @@ HTML = r"""<!DOCTYPE html>
     margin-bottom: 16px;
   }
   .card-title {
-    font-size: 10px; font-family: 'DM Mono', monospace;
+    font-size: 10px; font-family: var(--font-mono);
     color: var(--accent); letter-spacing: 2px; text-transform: uppercase;
     margin-bottom: 18px; display: flex; align-items: center; gap: 8px;
   }
@@ -258,13 +319,13 @@ HTML = r"""<!DOCTYPE html>
   .field:last-child { margin-bottom: 0; }
   label {
     display: block; font-size: 11px; color: var(--muted);
-    font-family: 'DM Mono', monospace; margin-bottom: 6px;
+    font-family: var(--font-mono); margin-bottom: 6px;
     letter-spacing: 1px; text-transform: uppercase;
   }
   input[type=text] {
     width: 100%; background: var(--bg);
     border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 14px; color: var(--text); font-family: 'DM Mono', monospace;
+    padding: 10px 14px; color: var(--text); font-family: var(--font-mono);
     font-size: 13px; transition: border-color .2s; outline: none;
   }
   input[type=text]:focus { border-color: var(--accent); }
@@ -276,7 +337,7 @@ HTML = r"""<!DOCTYPE html>
   .toggle-group { display: flex; gap: 8px; }
   .toggle-btn {
     padding: 8px 20px; border-radius: 8px; border: 1px solid var(--border);
-    background: transparent; color: var(--muted); font-family: 'Syne', sans-serif;
+    background: transparent; color: var(--muted); font-family: var(--font-ui);
     font-size: 13px; font-weight: 600; cursor: pointer; transition: all .15s;
   }
   .toggle-btn:hover { border-color: var(--accent); color: var(--text); }
@@ -288,7 +349,7 @@ HTML = r"""<!DOCTYPE html>
   }
   .switch-row:last-child { border-bottom: none; padding-bottom: 0; }
   .switch-label { font-size: 14px; }
-  .switch-sub { font-size: 11px; color: var(--muted); font-family: 'DM Mono', monospace; margin-top: 2px; }
+  .switch-sub { font-size: 11px; color: var(--muted); font-family: var(--font-mono); margin-top: 2px; }
   .switch { position: relative; width: 42px; height: 22px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
@@ -306,7 +367,7 @@ HTML = r"""<!DOCTYPE html>
   .btn-run {
     width: 100%; padding: 15px; border-radius: 12px;
     background: linear-gradient(135deg, var(--accent), var(--accent2));
-    border: none; color: #fff; font-family: 'Syne', sans-serif;
+    border: none; color: #fff; font-family: var(--font-ui);
     font-size: 15px; font-weight: 800; cursor: pointer;
     letter-spacing: 1px; text-transform: uppercase;
     transition: opacity .2s, transform .1s;
@@ -325,8 +386,8 @@ HTML = r"""<!DOCTYPE html>
   #progress-section { display: none; }
   .progress-bar-wrap { background: var(--border); border-radius: 99px; height: 5px; overflow: hidden; margin: 12px 0; }
   .progress-bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); border-radius: 99px; transition: width .3s; width: 0%; }
-  .progress-text { font-family: 'DM Mono', monospace; font-size: 12px; color: var(--muted); }
-  .progress-file { font-family: 'DM Mono', monospace; font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; }
+  .progress-text { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+  .progress-file { font-family: var(--font-mono); font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; }
 
   #result-section { display: none; }
 
@@ -336,7 +397,7 @@ HTML = r"""<!DOCTYPE html>
     border-radius: 10px; padding: 14px; text-align: center;
   }
   .stat-num { font-size: 30px; font-weight: 800; line-height: 1; }
-  .stat-label { font-size: 10px; color: var(--muted); font-family: 'DM Mono', monospace; margin-top: 4px; letter-spacing: 1px; text-transform: uppercase; }
+  .stat-label { font-size: 10px; color: var(--muted); font-family: var(--font-mono); margin-top: 4px; letter-spacing: 1px; text-transform: uppercase; }
   .stat-card.green .stat-num  { color: var(--green); }
   .stat-card.yellow .stat-num { color: var(--yellow); }
   .stat-card.red .stat-num    { color: var(--red); }
@@ -346,14 +407,14 @@ HTML = r"""<!DOCTYPE html>
   .table-controls { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
   .filter-btn {
     padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border);
-    background: transparent; color: var(--muted); font-family: 'DM Mono', monospace;
+    background: transparent; color: var(--muted); font-family: var(--font-mono);
     font-size: 10px; cursor: pointer; transition: all .15s; text-transform: uppercase; letter-spacing: 1px;
   }
   .filter-btn:hover, .filter-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   .search-input {
     margin-left: auto; padding: 4px 12px; border-radius: 6px;
     border: 1px solid var(--border); background: var(--bg);
-    color: var(--text); font-family: 'DM Mono', monospace; font-size: 11px;
+    color: var(--text); font-family: var(--font-mono); font-size: 11px;
     outline: none; width: 180px;
   }
   .search-input:focus { border-color: var(--accent); }
@@ -361,7 +422,7 @@ HTML = r"""<!DOCTYPE html>
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   thead th {
     text-align: left; padding: 7px 10px;
-    font-family: 'DM Mono', monospace; font-size: 10px;
+    font-family: var(--font-mono); font-size: 10px;
     color: var(--muted); letter-spacing: 1px; text-transform: uppercase;
     border-bottom: 1px solid var(--border); cursor: pointer; user-select: none;
   }
@@ -370,7 +431,7 @@ HTML = r"""<!DOCTYPE html>
   thead th.sorted .sa { opacity: 1; color: var(--accent); }
   tbody tr { border-bottom: 1px solid var(--border); transition: background .1s; }
   tbody tr:hover { background: rgba(124,106,247,.06); }
-  td { padding: 7px 10px; font-family: 'DM Mono', monospace; vertical-align: middle; }
+  td { padding: 7px 10px; font-family: var(--font-mono); vertical-align: middle; }
   td.fn { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   td.dp { max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
   td.sz { color: var(--muted); white-space: nowrap; }
@@ -385,14 +446,14 @@ HTML = r"""<!DOCTYPE html>
   .dry-badge {
     display: inline-block; padding: 4px 12px; border-radius: 6px;
     background: rgba(124,106,247,.15); color: var(--accent);
-    font-family: 'DM Mono', monospace; font-size: 11px; letter-spacing: 1px;
+    font-family: var(--font-mono); font-size: 11px; letter-spacing: 1px;
     text-transform: uppercase; margin-bottom: 16px;
   }
 
   .pagination { display: flex; gap: 5px; justify-content: center; margin-top: 14px; flex-wrap: wrap; }
   .page-btn {
     padding: 3px 10px; border-radius: 5px; border: 1px solid var(--border);
-    background: transparent; color: var(--muted); font-family: 'DM Mono', monospace;
+    background: transparent; color: var(--muted); font-family: var(--font-mono);
     font-size: 11px; cursor: pointer; transition: all .15s;
   }
   .page-btn:hover, .page-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -400,7 +461,7 @@ HTML = r"""<!DOCTYPE html>
   .btn-back {
     display: inline-block; margin-top: 18px; padding: 9px 18px;
     border-radius: 8px; border: 1px solid var(--border);
-    background: transparent; color: var(--text); font-family: 'Syne', sans-serif;
+    background: transparent; color: var(--text); font-family: var(--font-ui);
     font-size: 13px; font-weight: 600; cursor: pointer; transition: all .15s;
   }
   .btn-back:hover { border-color: var(--accent); color: var(--accent); }
@@ -409,7 +470,7 @@ HTML = r"""<!DOCTYPE html>
     position: fixed; bottom: 20px; right: 20px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 10px; padding: 10px 16px;
-    font-family: 'DM Mono', monospace; font-size: 12px;
+    font-family: var(--font-mono); font-size: 12px;
     box-shadow: 0 8px 32px rgba(0,0,0,.4);
     transform: translateY(60px); opacity: 0; transition: all .3s; z-index: 999;
   }
@@ -428,7 +489,7 @@ HTML = r"""<!DOCTYPE html>
   <header>
     <div class="logo">// tool v3.0</div>
     <h1>Organizator<br><span>Fișiere</span></h1>
-    <p class="subtitle">zero dependințe &middot; python built-in &middot; linux / mac / windows</p>
+    <p class="subtitle">zero dependințe &middot; python built-in &middot; linux / mac / windows__PIL_NOTA__</p>
   </header>
 
   <!-- CONFIG -->
@@ -485,7 +546,7 @@ HTML = r"""<!DOCTYPE html>
           <div class="switch-sub" id="sterge-sub">elimină fișierele sub
             <input type="number" id="limita_kb" value="50" min="1" max="99999"
               style="width:58px;background:var(--bg);border:1px solid var(--border);border-radius:5px;
-                     padding:1px 6px;color:var(--accent);font-family:'DM Mono',monospace;font-size:11px;
+                     padding:1px 6px;color:var(--accent);font-family:var(--font-mono);font-size:11px;
                      outline:none;text-align:center;"
               onfocus="this.style.borderColor='var(--accent)'"
               onblur="this.style.borderColor='var(--border)'"
@@ -504,7 +565,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row">
         <div>
           <div class="switch-label">Omite duplicate</div>
-          <div class="switch-sub">detectare prin hash MD5</div>
+          <div class="switch-sub">detectare prin hash de conținut (BLAKE2)</div>
         </div>
         <label class="switch"><input type="checkbox" id="omit_duplicate"><span class="slider"></span></label>
       </div>
@@ -533,6 +594,7 @@ HTML = r"""<!DOCTYPE html>
       </div>
       <div class="progress-text" id="prog-text">0 / 0 fișiere</div>
       <div class="progress-file" id="prog-file">—</div>
+      <button class="btn-back" id="btn-stop" onclick="opresteProcesarea()">■ Oprește</button>
     </div>
   </div>
 
@@ -540,6 +602,9 @@ HTML = r"""<!DOCTYPE html>
   <div id="result-section">
     <div class="card">
       <div class="card-title">Rezultate</div>
+      <div id="err-banner" class="dry-badge" style="display:none;background:rgba(248,113,113,.15);color:var(--red)"></div>
+      <div id="stop-badge" class="dry-badge" style="display:none;background:rgba(251,191,36,.15);color:var(--yellow)">■ Oprit manual — procesare incompletă</div>
+      <div id="warn-banner" class="dry-badge" style="display:none;background:rgba(251,191,36,.15);color:var(--yellow)"></div>
       <div id="dry-badge" class="dry-badge" style="display:none">⚡ Dry-run — nicio modificare reală</div>
       <div class="stats-grid" id="stats-grid"></div>
       <div class="table-controls">
@@ -574,6 +639,13 @@ HTML = r"""<!DOCTYPE html>
 
 <script>
   const TOKEN = '__TOKEN__';
+
+  // Numele de fisiere sunt date nesigure — escape inainte de orice innerHTML
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c =>
+      ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
   let metoda = 'c';
   let modOrganizare = 'ext';
   let allData = [], filteredData = [];
@@ -604,10 +676,12 @@ HTML = r"""<!DOCTYPE html>
       });
       if (!r.ok) throw new Error(await r.text());
       const rezultat = await r.json();
+      if (rezultat.dir_inaccesibile > 0)
+        toast(`⚠ ${rezultat.dir_inaccesibile} foldere nu au putut fi citite (permisiuni)`, 'err');
       const cont = document.getElementById('ext-chips');
-      if (!rezultat.length) { cont.innerHTML = '<span class="switch-sub">Niciun fișier găsit în sursă.</span>'; return; }
-      cont.innerHTML = rezultat.map(it =>
-        `<button type="button" class="filter-btn active" data-ext="${it.ext}" onclick="toggleExt(this)">${it.ext} (${it.nr})</button>`
+      if (!rezultat.extensii.length) { cont.innerHTML = '<span class="switch-sub">Niciun fișier găsit în sursă.</span>'; return; }
+      cont.innerHTML = rezultat.extensii.map(it =>
+        `<button type="button" class="filter-btn active" data-ext="${esc(it.ext)}" onclick="toggleExt(this)">${esc(it.ext)} (${it.nr})</button>`
       ).join('');
       syncExtInclude();
     } catch(e) {
@@ -696,9 +770,20 @@ HTML = r"""<!DOCTYPE html>
     document.getElementById('progress-section').style.display = 'none';
     document.getElementById('result-section').style.display = 'block';
     if (res.dry_run) document.getElementById('dry-badge').style.display = 'inline-block';
+    if (res.eroare) {
+      const eb = document.getElementById('err-banner');
+      eb.textContent = '✕ Eroare: ' + res.eroare;
+      eb.style.display = 'inline-block';
+    }
+    if (res.oprit) document.getElementById('stop-badge').style.display = 'inline-block';
+    if (res.dir_inaccesibile > 0) {
+      const wb = document.getElementById('warn-banner');
+      wb.textContent = `⚠ ${res.dir_inaccesibile} foldere nu au putut fi citite (permisiuni)`;
+      wb.style.display = 'inline-block';
+    }
     const s = res.stats;
     document.getElementById('stats-grid').innerHTML = `
-      <div class="stat-card green">  <div class="stat-num">${s.procesat}</div>  <div class="stat-label">${res.actiune}</div></div>
+      <div class="stat-card green">  <div class="stat-num">${s.procesat}</div>  <div class="stat-label">${res.actiune || 'Procesate'}</div></div>
       <div class="stat-card yellow"> <div class="stat-num">${s.sters}</div>     <div class="stat-label">Șterse</div></div>
       <div class="stat-card purple"> <div class="stat-num">${s.duplicate}</div> <div class="stat-label">Duplicate</div></div>
       <div class="stat-card muted">  <div class="stat-num">${s.omis_ext}</div>  <div class="stat-label">Omise ext.</div></div>
@@ -715,7 +800,7 @@ HTML = r"""<!DOCTYPE html>
       'duplicat': ['b-dup','Duplicat'], 'omis-ext': ['b-dup','Omis ext.'],
       'dry-run': ['b-dry','Dry-run'], 'eroare': ['b-err','Eroare'],
     };
-    const [cls, lbl] = m[status] || ['b-dup', status];
+    const [cls, lbl] = m[status] || ['b-dup', esc(status)];
     return `<span class="badge ${cls}">${lbl}</span>`;
   }
 
@@ -751,10 +836,10 @@ HTML = r"""<!DOCTYPE html>
     document.getElementById('tbl').innerHTML = filteredData.slice(start, start+PER).map(r => `
       <tr>
         <td>${badge(r.status)}</td>
-        <td class="fn" title="${r.fisier}">${r.fisier}</td>
-        <td class="dp" title="${r.dest}">${r.dest||'—'}</td>
-        <td class="sz">${r.marime}</td>
-        <td style="font-size:11px;color:var(--muted)">${r.motiv||''}</td>
+        <td class="fn" title="${esc(r.fisier)}">${esc(r.fisier)}</td>
+        <td class="dp" title="${esc(r.dest)}">${esc(r.dest)||'—'}</td>
+        <td class="sz">${esc(r.marime)}</td>
+        <td style="font-size:11px;color:var(--muted)">${esc(r.motiv||'')}</td>
       </tr>`).join('');
     const pages = Math.ceil(filteredData.length/PER);
     document.getElementById('pag').innerHTML = pages<=1 ? '' :
@@ -767,9 +852,21 @@ HTML = r"""<!DOCTYPE html>
 
   function filtreaza(f, btn) {
     activeFilter = f;
-    document.querySelectorAll('.filter-btn').forEach(b=>b.classList.remove('active'));
+    // doar butoanele din rezultate — nu si chip-urile de extensii din config
+    document.querySelectorAll('#result-section .filter-btn').forEach(b=>b.classList.remove('active'));
     btn.classList.add('active');
     applyFilter();
+  }
+
+  async function opresteProcesarea() {
+    try {
+      const r = await fetch('/stop', {method:'POST', headers:{'X-FileFlow-Token': TOKEN}});
+      if (!r.ok) throw new Error(await r.text());
+      document.getElementById('btn-stop').disabled = true;
+      toast('Oprire cerută — se finalizează fișierul curent...');
+    } catch(e) {
+      toast('Eroare: ' + e.message, 'err');
+    }
   }
 
   function cauta(v) { searchTerm=v; applyFilter(); }
@@ -791,7 +888,11 @@ HTML = r"""<!DOCTYPE html>
     document.getElementById('progress-section').style.display = 'none';
     document.getElementById('result-section').style.display = 'none';
     document.getElementById('btn-start').disabled = false;
+    document.getElementById('btn-stop').disabled = false;
     document.getElementById('dry-badge').style.display = 'none';
+    document.getElementById('err-banner').style.display = 'none';
+    document.getElementById('stop-badge').style.display = 'none';
+    document.getElementById('warn-banner').style.display = 'none';
     document.getElementById('prog-bar').style.width = '0%';
     allData = []; filteredData = [];
   }
@@ -807,75 +908,120 @@ HTML = r"""<!DOCTYPE html>
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
+    def _host_valid(self):
+        # Anti DNS-rebinding: un site extern poate rezolva propriul domeniu
+        # spre 127.0.0.1 si ar citi pagina (inclusiv token-ul) daca nu
+        # verificam ca cererea e adresata chiar noua.
+        port = self.server.server_port
+        return self.headers.get('Host', '') in (
+            f'127.0.0.1:{port}', f'localhost:{port}', '127.0.0.1', 'localhost'
+        )
+
+    def _token_valid(self):
+        return secrets.compare_digest(self.headers.get('X-FileFlow-Token', ''), TOKEN)
+
     def do_GET(self):
+        if not self._host_valid():
+            self._send(403, 'text/plain', b'Host invalid'); return
         path = urlparse(self.path).path
         if path == '/':
-            pagina = HTML.replace('__TOKEN__', TOKEN)
+            nota_pil = '' if PIL_DISPONIBIL else (
+                ' &middot; <span style="color:var(--yellow)">EXIF indisponibil — '
+                'pozele se sortează după data fișierului (pip install pillow)</span>'
+            )
+            pagina = HTML.replace('__TOKEN__', TOKEN).replace('__PIL_NOTA__', nota_pil)
             self._send(200, 'text/html; charset=utf-8', pagina.encode())
         elif path == '/progress':
+            prog = state["progress"]  # o singura citire — worker-ul inlocuieste dict-ul intreg
             data = {
                 "running": state["running"],
-                "current": state["progress"]["current"],
-                "total":   state["progress"]["total"],
-                "fisier":  state["progress"]["fisier"],
+                "current": prog["current"],
+                "total":   prog["total"],
+                "fisier":  prog["fisier"],
                 "result":  state["result"],
             }
             self._send(200, 'application/json', json.dumps(data).encode())
         elif path == '/scaneaza':
-            if not secrets.compare_digest(self.headers.get('X-FileFlow-Token', ''), TOKEN):
+            if not self._token_valid():
                 self._send(403, 'text/plain', b'Token invalid'); return
             sursa = parse_qs(urlparse(self.path).query).get('sursa', [''])[0]
             if not os.path.isdir(sursa):
                 self._send(400, 'text/plain', f'Sursa nu exista: {sursa}'.encode()); return
+            fisiere, dir_inaccesibile = colecteaza_fisiere(sursa)
             contor = Counter()
-            for cale in colecteaza_fisiere(sursa):
+            for cale in fisiere:
                 ext = os.path.splitext(cale)[1].lower().lstrip('.') or 'fara_extensie'
                 contor[ext] += 1
-            rezultat = sorted(
-                ({"ext": e, "nr": n} for e, n in contor.items()),
-                key=lambda x: -x["nr"]
-            )
+            rezultat = {
+                "extensii": sorted(
+                    ({"ext": e, "nr": n} for e, n in contor.items()),
+                    key=lambda x: -x["nr"]
+                ),
+                "dir_inaccesibile": dir_inaccesibile,
+            }
             self._send(200, 'application/json', json.dumps(rezultat).encode())
         else:
             self._send(404, 'text/plain', b'Not found')
 
     def do_POST(self):
+        if not self._host_valid():
+            self._send(403, 'text/plain', b'Host invalid'); return
         if self.path == '/start':
-            if not secrets.compare_digest(self.headers.get('X-FileFlow-Token', ''), TOKEN):
+            if not self._token_valid():
                 self._send(403, 'text/plain', b'Token invalid'); return
 
-            length = int(self.headers.get('Content-Length', 0))
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+            except ValueError:
+                length = -1
+            if not 0 < length <= 1_000_000:
+                self._send(400, 'text/plain', b'Content-Length invalid'); return
             try:
                 cfg = json.loads(self.rfile.read(length))
+                if not isinstance(cfg, dict): raise ValueError
             except Exception:
                 self._send(400, 'text/plain', b'Bad JSON'); return
 
-            if state["running"]:
-                self._send(409, 'text/plain', b'Already running'); return
+            eroare = valideaza_cfg(cfg)
+            if eroare:
+                self._send(400, 'text/plain', eroare.encode()); return
 
-            sursa = cfg.get("sursa", "")
-            dest  = cfg.get("destinatie", "")
-            if not os.path.isdir(sursa):
-                self._send(400, 'text/plain', f'Sursa nu exista: {sursa}'.encode()); return
-            if os.path.abspath(sursa) == os.path.abspath(dest):
-                self._send(400, 'text/plain', b'Sursa si destinatia nu pot fi identice'); return
+            with state_lock:
+                if state["running"]:
+                    self._send(409, 'text/plain', b'Already running'); return
+                state["running"]    = True
+                state["result"]     = None
+                state["progress"]   = {"current": 0, "total": 0, "fisier": ""}
+                state["stop_event"] = threading.Event()
 
-            state["running"]  = True
-            state["result"]   = None
-            state["progress"] = {"current": 0, "total": 0, "fisier": ""}
+            stop_event = state["stop_event"]
 
             def run():
                 def cb(cur, tot, f):
                     state["progress"] = {"current": cur, "total": tot, "fisier": f}
                 try:
-                    state["result"] = organizeaza(cfg, cb)
+                    state["result"] = organizeaza(cfg, cb, stop_event)
                 except Exception as e:
-                    state["result"] = {"log": [], "stats": {}, "eroare": str(e)}
+                    state["result"] = {
+                        "log": [], "actiune": "", "dry_run": False,
+                        "stats": {"procesat": 0, "sters": 0, "duplicate": 0,
+                                  "omis_ext": 0, "erori": 0},
+                        "eroare": str(e),
+                    }
                 finally:
                     state["running"] = False
 
             threading.Thread(target=run, daemon=True).start()
             self._send(200, 'application/json', b'{"ok":true}')
+        elif self.path == '/stop':
+            if not self._token_valid():
+                self._send(403, 'text/plain', b'Token invalid'); return
+            ev = state["stop_event"]
+            if state["running"] and ev is not None:
+                ev.set()
+                self._send(200, 'application/json', b'{"ok":true}')
+            else:
+                self._send(409, 'text/plain', b'Niciun proces in curs')
         else:
             self._send(404, 'text/plain', b'Not found')
 
@@ -883,6 +1029,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', len(body))
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; "
+                         "img-src data:; base-uri 'none'; form-action 'none'; "
+                         "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -892,8 +1045,16 @@ class Handler(BaseHTTPRequestHandler):
 # ─────────────────────────────────────────────────────────────
 
 if __name__ == '__main__':
-    server = HTTPServer(('127.0.0.1', PORT), Handler)
-    url    = f'http://127.0.0.1:{PORT}'
+    server = None
+    for port in range(PORT, PORT + 10):
+        try:
+            server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise SystemExit(f'Niciun port liber intre {PORT} si {PORT + 9}.')
+    url = f'http://127.0.0.1:{server.server_port}'
     print(f'\n  Organizator Fisiere')
     print(f'  ---------------------')
     print(f'  Deschide:  {url}')

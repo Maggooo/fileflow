@@ -21,11 +21,13 @@ Everything lives in [fileflow.py](fileflow.py) — there is no other source file
 - **`HTML`** — the entire frontend (HTML/CSS/JS) as one triple-quoted string,
   served inline by the server. There is no separate static file or build step.
 - **`Handler`** (`http.server.BaseHTTPRequestHandler` subclass) — routes
-  `/`, `/scaneaza`, `/start`, `/progress`. See README.md's "How it works"
-  section for the endpoint table.
-- **`state`** — a single global dict shared between the request thread and
-  the background worker thread spawned per `/start` call. There's no queue or
-  lock; only one job can run at a time (`/start` returns 409 if already running).
+  `/`, `/scaneaza`, `/start`, `/stop`, `/progress`. See README.md's "How it
+  works" section for the endpoint table.
+- **`state`** — a single global dict shared between request threads and
+  the background worker thread spawned per `/start` call. The server is a
+  `ThreadingHTTPServer`; `state_lock` guards the "already running" check so
+  only one job can run at a time (`/start` returns 409 if already running).
+  A `threading.Event` in `state["stop_event"]` lets `/stop` cancel the job.
 
 ## Conventions to preserve
 
@@ -38,9 +40,14 @@ Everything lives in [fileflow.py](fileflow.py) — there is no other source file
 - **Token auth**: `TOKEN = secrets.token_hex(16)` is generated once at process
   start and required (via `X-FileFlow-Token` header, checked with
   `secrets.compare_digest`) on state-changing/disclosing routes (`/start`,
-  `/scaneaza`). New routes that read from the filesystem or trigger actions
-  should be protected the same way; `/` and `/progress` are intentionally open
-  since they don't accept attacker-controlled paths.
+  `/stop`, `/scaneaza`). New routes that read from the filesystem or trigger
+  actions should be protected the same way; `/` and `/progress` are
+  intentionally open since they don't accept attacker-controlled paths.
+  All routes also validate the `Host` header (anti DNS-rebinding), and
+  `_send` attaches security headers (CSP, X-Frame-Options, nosniff) — keep
+  both on any new route, and don't add external resources to `HTML` (the CSP
+  and the offline-first design both forbid them). Anything interpolated into
+  `innerHTML` on the frontend must go through `esc()`.
 - Keep README.md's "How it works" endpoint table and "Run" command in sync
   whenever routes or the entry-point filename change — they drifted out of
   sync before (README referenced a nonexistent `organizator.py`).
