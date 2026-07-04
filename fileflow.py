@@ -12,7 +12,6 @@ from urllib.parse import urlparse, parse_qs
 
 try:
     from PIL import Image
-    from PIL.ExifTags import TAGS
     PIL_DISPONIBIL = True
 except ImportError:
     PIL_DISPONIBIL = False
@@ -36,16 +35,27 @@ def hash_fisier(cale, bloc=65536):
 # Doar formatele care pot contine EXIF — evita Image.open pe video/arhive mari
 EXTENSII_EXIF = {"jpg", "jpeg", "tif", "tiff", "png", "webp", "heic", "heif"}
 
+EXIF_SUBIFD             = 0x8769  # pointer catre Exif SubIFD in IFD0
+TAG_DATETIME_ORIGINAL   = 36867   # traieste in Exif SubIFD, nu in IFD0
+TAG_DATETIME_DIGITIZED  = 36868   # idem
+TAG_DATETIME            = 306     # IFD0 — "data ultimei modificari a fisierului"
+
 def data_exif(cale):
     if not PIL_DISPONIBIL:
         return None
     try:
         with Image.open(cale) as img:
             exif = img.getexif()
-            if exif:
-                for tag, val in exif.items():
-                    if TAGS.get(tag) == "DateTimeOriginal":
-                        return datetime.strptime(val, "%Y:%m:%d %H:%M:%S")
+            if not exif:
+                return None
+            # img.getexif() intoarce doar IFD0; DateTimeOriginal e in sub-IFD-ul
+            # dedicat Exif, accesibil separat prin get_ifd — altfel nu e vazut
+            # niciodata, indiferent cate poze au de fapt data corecta in EXIF.
+            sub   = exif.get_ifd(EXIF_SUBIFD)
+            bruta = sub.get(TAG_DATETIME_ORIGINAL) or sub.get(TAG_DATETIME_DIGITIZED) \
+                or exif.get(TAG_DATETIME)
+            if bruta:
+                return datetime.strptime(bruta, "%Y:%m:%d %H:%M:%S")
     except Exception:
         pass
     return None
