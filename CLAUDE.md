@@ -18,6 +18,12 @@ Everything lives in [fileflow.py](fileflow.py) — there is no other source file
 - **Organizing logic** (`organizeaza`, `obtine_data_creare`, `hash_fisier`,
   `rezolva_conflict`, `colecteaza_fisiere`) — pure functions, no server
   dependency. This is where file-moving/copying/dedup/filtering behavior lives.
+  `obtine_data_creare` returns `(data, incerta)` — `incerta=True` only when the
+  file is an image type (`EXTENSII_EXIF`) that had neither an EXIF nor an XMP
+  date, so the caller fell back to file mtime. Other file types never set
+  `incerta` since no metadata was ever attempted for them. `organizeaza` uses
+  this to route uncertain-date photos into `FOLDER_FARA_METADATA` when
+  `separa_fara_data` is on, instead of silently trusting a possibly-wrong mtime.
 - **`HTML`** — the entire frontend (HTML/CSS/JS) as one triple-quoted string,
   served inline by the server. There is no separate static file or build step.
 - **`Handler`** (`http.server.BaseHTTPRequestHandler` subclass) — routes

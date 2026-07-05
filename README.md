@@ -61,6 +61,7 @@ Source/                  Destination/
 - **Dry-run mode** — full simulation with no actual changes made, including conflict-suffix previews
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
 - **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
+- **Separate untrustworthy dates** — photos with no EXIF or XMP date go into `fara_metadata/<ext>` instead of being silently sorted by file modification time, which often reflects a copy/download date rather than the actual photo date
 - **Interactive report** — filterable and sortable table of all operations performed
 - **Zero dependencies** — uses only the Python standard library
 
@@ -113,7 +114,7 @@ FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, s
 
 The UI polls `/progress` every 400ms until the job is complete. State-changing requests (`/start`, `/stop`, `/scaneaza`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
 
-If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the EXIF `DateTimeOriginal` tag for more accurate photo dates; otherwise it falls back to file timestamps. This is an optional enhancement — the core tool still has zero required dependencies.
+If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the EXIF `DateTimeOriginal` tag for more accurate photo dates, falling back to an embedded XMP date (e.g. `MicrosoftPhoto:DateAcquired`, written by tools like Windows Photo Gallery) when EXIF has none; otherwise it falls back to file timestamps. This is an optional enhancement — the core tool still has zero required dependencies.
 
 ---
 

@@ -17,10 +17,11 @@ try:
 except ImportError:
     PIL_DISPONIBIL = False
 
-LIMITA_MARIME_KB = 50
-FOLDER_BACKUP    = "_backup_sters"
-PORT             = 7491
-TOKEN            = secrets.token_hex(16)
+LIMITA_MARIME_KB     = 50
+FOLDER_BACKUP        = "_backup_sters"
+FOLDER_FARA_METADATA = "fara_metadata"
+PORT                 = 7491
+TOKEN                = secrets.token_hex(16)
 
 # ─────────────────────────────────────────────────────────────
 #  LOGICA ORGANIZARE
@@ -96,17 +97,21 @@ def data_xmp(img):
     return None
 
 def obtine_data_creare(cale):
-    # 1. EXIF DateTimeOriginal / XMP (cel mai precis pentru poze)
+    # Intoarce (data, incerta). incerta=True doar cand extensia e un tip de
+    # imagine pentru care AM incercat EXIF/XMP si n-am gasit nimic — pentru
+    # orice alt tip de fisier (video, pdf, etc.) nu s-a incercat niciodata
+    # altceva decat data fisierului, deci nu e nimic "incert" de semnalat.
     ext = os.path.splitext(cale)[1].lower().lstrip('.')
+    incerta = False
     if ext in EXTENSII_EXIF:
         d = data_exif(cale)
         if d:
-            return d
-    # 2. Fallback pe data fisierului
+            return d, False
+        incerta = True
     s = os.stat(cale)
-    if hasattr(s, "st_birthtime"):
-        return datetime.fromtimestamp(s.st_birthtime)
-    return datetime.fromtimestamp(s.st_mtime)
+    fallback = datetime.fromtimestamp(s.st_birthtime) if hasattr(s, "st_birthtime") \
+        else datetime.fromtimestamp(s.st_mtime)
+    return fallback, incerta
 
 def rezolva_conflict(cale, ocupate=None):
     # `ocupate` = destinatii deja planificate in aceeasi rulare; in dry-run
@@ -144,6 +149,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     limita_kb      = cfg.get("limita_kb", LIMITA_MARIME_KB)
     omit_dup       = cfg.get("omit_duplicate", False)
     mod_organizare = cfg.get("mod_organizare", "ext")
+    separa_fara_data = cfg.get("separa_fara_data", False)
 
     fisiere, dir_inaccesibile = colecteaza_fisiere(src)
     total   = len(fisiere)
@@ -151,7 +157,8 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     hashuri = {}
     ocupate = set()
     oprit   = False
-    stats   = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0}
+    stats   = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0,
+               "fara_metadata": 0}
 
     # Doar fisierele cu marime comuna pot fi duplicate — restul nu se hash-uiesc
     marimi = Counter()
@@ -220,15 +227,20 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 h = None
 
         # 4. Calcul destinatie
+        incerta = False
         if mod_organizare == "structura":
             rel_dir  = os.path.dirname(os.path.relpath(cale, src))
             folder_d = os.path.join(dest, rel_dir) if rel_dir else dest
         else:
-            data     = obtine_data_creare(cale)
-            folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
+            data, incerta = obtine_data_creare(cale)
+            if separa_fara_data and incerta:
+                folder_d = os.path.join(dest, FOLDER_FARA_METADATA, ext_grup)
+            else:
+                folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
         cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
         ocupate.add(cale_dest)
         dest_rel   = os.path.relpath(cale_dest, dest)
+        fara_meta  = separa_fara_data and incerta
 
         # 5. Copiere / Mutare
         try:
@@ -238,7 +250,10 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 else:             shutil.copy2(cale, cale_dest)
                 if omit_dup and h is not None: hashuri[h] = cale_dest
             status = "dry-run" if dry_run else actiune.lower()
-            inregistreaza(entry, status, "procesat", dest=dest_rel)
+            motiv  = "fără dată EXIF/XMP" if fara_meta else ""
+            inregistreaza(entry, status, "procesat", dest=dest_rel, motiv=motiv)
+            if fara_meta:
+                stats["fara_metadata"] += 1
         except Exception as e:
             # Originalul n-a ajuns in destinatie — nu-l lasa sa "acopere"
             # fisierele identice care urmeaza
@@ -278,7 +293,7 @@ def valideaza_cfg(cfg):
     cfg["sursa"], cfg["destinatie"] = sursa, dest
     cfg["ext_include"] = str(cfg.get("ext_include", ""))
     cfg["ext_exclude"] = str(cfg.get("ext_exclude", ""))
-    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate"):
+    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate", "separa_fara_data"):
         cfg[k] = bool(cfg.get(k, False))
     return None
 
@@ -614,6 +629,13 @@ HTML = r"""<!DOCTYPE html>
         </div>
         <label class="switch"><input type="checkbox" id="omit_duplicate"><span class="slider"></span></label>
       </div>
+      <div class="switch-row" id="separa-fara-data-row">
+        <div>
+          <div class="switch-label">Separă fișierele fără dată sigură</div>
+          <div class="switch-sub">pozele fără EXIF/XMP merg în fara_metadata/ în loc să fie datate după fișier</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="separa_fara_data"><span class="slider"></span></label>
+      </div>
       <div class="switch-row">
         <div>
           <div class="switch-label">Dry-run</div>
@@ -710,6 +732,10 @@ HTML = r"""<!DOCTYPE html>
     btn.parentElement.querySelectorAll('.toggle-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     modOrganizare = btn.dataset.val;
+    // fara data are sens doar cand se organizeaza dupa data (mod "ext")
+    const row = document.getElementById('separa-fara-data-row');
+    row.style.opacity = modOrganizare === 'ext' ? '1' : '.3';
+    row.style.pointerEvents = modOrganizare === 'ext' ? 'auto' : 'none';
   }
 
   async function scaneazaExtensii() {
@@ -774,6 +800,7 @@ HTML = r"""<!DOCTYPE html>
       limita_kb:      parseInt(document.getElementById('limita_kb').value) || 50,
       backup_mici:    document.getElementById('backup_mici').checked,
       omit_duplicate: document.getElementById('omit_duplicate').checked,
+      separa_fara_data: document.getElementById('separa_fara_data').checked,
       dry_run:        document.getElementById('dry_run').checked,
     };
 
@@ -832,6 +859,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="stat-card yellow"> <div class="stat-num">${s.sters}</div>     <div class="stat-label">Șterse</div></div>
       <div class="stat-card purple"> <div class="stat-num">${s.duplicate}</div> <div class="stat-label">Duplicate</div></div>
       <div class="stat-card muted">  <div class="stat-num">${s.omis_ext}</div>  <div class="stat-label">Omise ext.</div></div>
+      <div class="stat-card yellow"> <div class="stat-num">${s.fara_metadata||0}</div> <div class="stat-label">Fără metadată</div></div>
       <div class="stat-card red">    <div class="stat-num">${s.erori}</div>     <div class="stat-label">Erori</div></div>
     `;
     allData = res.log;
@@ -1050,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                     state["result"] = {
                         "log": [], "actiune": "", "dry_run": False,
                         "stats": {"procesat": 0, "sters": 0, "duplicate": 0,
-                                  "omis_ext": 0, "erori": 0},
+                                  "omis_ext": 0, "erori": 0, "fara_metadata": 0},
                         "eroare": str(e),
                     }
                 finally:
