@@ -5,6 +5,7 @@ Ruleaza: python3 fileflow.py
 """
 
 import os, shutil, hashlib, json, threading, webbrowser, secrets
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from collections import Counter
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -46,22 +47,56 @@ def data_exif(cale):
     try:
         with Image.open(cale) as img:
             exif = img.getexif()
-            if not exif:
-                return None
-            # img.getexif() intoarce doar IFD0; DateTimeOriginal e in sub-IFD-ul
-            # dedicat Exif, accesibil separat prin get_ifd — altfel nu e vazut
-            # niciodata, indiferent cate poze au de fapt data corecta in EXIF.
-            sub   = exif.get_ifd(EXIF_SUBIFD)
-            bruta = sub.get(TAG_DATETIME_ORIGINAL) or sub.get(TAG_DATETIME_DIGITIZED) \
-                or exif.get(TAG_DATETIME)
-            if bruta:
-                return datetime.strptime(bruta, "%Y:%m:%d %H:%M:%S")
+            if exif:
+                # img.getexif() intoarce doar IFD0; DateTimeOriginal e in sub-IFD-ul
+                # dedicat Exif, accesibil separat prin get_ifd — altfel nu e vazut
+                # niciodata, indiferent cate poze au de fapt data corecta in EXIF.
+                sub   = exif.get_ifd(EXIF_SUBIFD)
+                bruta = sub.get(TAG_DATETIME_ORIGINAL) or sub.get(TAG_DATETIME_DIGITIZED) \
+                    or exif.get(TAG_DATETIME)
+                if bruta:
+                    return datetime.strptime(bruta, "%Y:%m:%d %H:%M:%S")
+            # Fara data in EXIF (sau fara EXIF deloc) — incearca pachetul XMP,
+            # scris separat de unele unelte (ex. Windows Photo Gallery).
+            return data_xmp(img)
     except Exception:
         pass
     return None
 
+XMP_SEMNATURA = b"http://ns.adobe.com/xap/1.0/"
+# ordine de incredere, cel mai apropiat de momentul capturii primul —
+# unele unelte (ex. Windows Photo Gallery) scriu doar DateAcquired
+CAMPURI_DATA_XMP = ("DateTimeOriginal", "DateCreated", "CreateDate", "DateAcquired")
+
+def data_xmp(img):
+    # Pillow are Image.getxmp(), dar necesita pachetul optional defusedxml
+    # (altfel intoarce mut {}) — parsam noi pachetul XMP brut cu stdlib,
+    # ca sa nu adaugam o dependinta noua doar pentru un fallback de data.
+    for segment, continut in getattr(img, "applist", ()):
+        if segment != "APP1":
+            continue
+        semnatura, _, xml_bytes = continut.partition(b"\x00")
+        if semnatura != XMP_SEMNATURA:
+            continue
+        try:
+            radacina = ET.fromstring(xml_bytes)
+        except ET.ParseError:
+            return None
+        valori = {}
+        for el in radacina.iter():
+            nume = el.tag.rsplit('}', 1)[-1]  # scoate namespace-ul Clark {uri}Nume
+            if nume in CAMPURI_DATA_XMP and el.text and nume not in valori:
+                valori[nume] = el.text
+        for camp in CAMPURI_DATA_XMP:
+            if camp in valori:
+                try:
+                    return datetime.fromisoformat(valori[camp].replace('Z', '+00:00'))
+                except ValueError:
+                    continue
+    return None
+
 def obtine_data_creare(cale):
-    # 1. EXIF DateTimeOriginal (cel mai precis pentru poze)
+    # 1. EXIF DateTimeOriginal / XMP (cel mai precis pentru poze)
     ext = os.path.splitext(cale)[1].lower().lstrip('.')
     if ext in EXTENSII_EXIF:
         d = data_exif(cale)
