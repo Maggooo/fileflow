@@ -457,9 +457,9 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     baza_dest      = baza_structura(src, dest, cfg.get("include_sursa", False))
 
     fisiere, dir_inaccesibile, dir_repo = colecteaza_fisiere(src)
-    # Sortarea pe extensii ar imprastia un repo git — acolo ramane intreg pe loc
+    # Sortarea dupa extensie/data ar imprastia un repo git — acolo ramane intreg pe loc
     repouri = Counter()
-    if mod_organizare == "ext" and dir_repo:
+    if mod_organizare != "structura" and dir_repo:
         repouri = Counter(dir_repo[d] for d in map(os.path.dirname, fisiere) if d in dir_repo)
         fisiere = [c for c in fisiere if os.path.dirname(c) not in dir_repo]
     # inainte de mutare, ca dry-run-ul sa vada exact aceleasi foldere
@@ -598,10 +598,11 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 if incredere is not None:
                     incerta = incredere < PRAG_INCREDERE
                     motiv   = f"dată {incredere}% sigură: {explicatie}"
+                pe_ext = [ext_grup] if mod_organizare == "ext" else []
                 if separa_fara_data and incerta:
-                    folder_d = os.path.join(dest, FOLDER_FARA_METADATA, ext_grup)
+                    folder_d = os.path.join(dest, FOLDER_FARA_METADATA, *pe_ext)
                 else:
-                    folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
+                    folder_d = os.path.join(dest, *pe_ext, str(data.year), data.strftime("%m-%B"))
             cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
             ocupate.add(cale_dest)
             dest_rel   = os.path.relpath(cale_dest, dest)
@@ -653,7 +654,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         for r, _, _ in os.walk(src, topdown=False):
             if r == src or r in nereproduse: continue
             # fara refs/ si objects/, chiar goale, git nu mai recunoaste repo-ul
-            if mod_organizare == "ext" and r in dir_repo: continue
+            if mod_organizare != "structura" and r in dir_repo: continue
             try:
                 os.rmdir(r)
                 jurnal.adauga("folder", r)
@@ -681,7 +682,7 @@ def valideaza_cfg(cfg):
         return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
     if cfg.get("metoda") not in ("c", "m"):
         return 'Metoda invalida (asteptat "c" sau "m")'
-    if cfg.get("mod_organizare", "ext") not in ("ext", "structura"):
+    if cfg.get("mod_organizare", "ext") not in ("ext", "an", "structura"):
         return 'Mod de organizare invalid'
     try:
         cfg["limita_kb"] = float(cfg.get("limita_kb", LIMITA_MARIME_KB))
@@ -991,6 +992,7 @@ HTML = r"""<!DOCTYPE html>
         <label>Organizare</label>
         <div class="toggle-group">
           <button class="toggle-btn active" data-val="ext" onclick="setModOrganizare(this)">Extensie / An / Lună</button>
+          <button class="toggle-btn" data-val="an" onclick="setModOrganizare(this)">An / Lună</button>
           <button class="toggle-btn" data-val="structura" onclick="setModOrganizare(this)">Păstrează structura foldere</button>
         </div>
       </div>
@@ -1142,10 +1144,10 @@ HTML = r"""<!DOCTYPE html>
     btn.parentElement.querySelectorAll('.toggle-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     modOrganizare = btn.dataset.val;
-    // fara data are sens doar cand se organizeaza dupa data (mod "ext")
+    // fara data are sens doar cand se organizeaza dupa data (modurile "ext" si "an")
     const row = document.getElementById('separa-fara-data-row');
-    row.style.opacity = modOrganizare === 'ext' ? '1' : '.3';
-    row.style.pointerEvents = modOrganizare === 'ext' ? 'auto' : 'none';
+    row.style.opacity = modOrganizare !== 'structura' ? '1' : '.3';
+    row.style.pointerEvents = modOrganizare !== 'structura' ? 'auto' : 'none';
     // folderul sursa se poate pastra doar cand se pastreaza structura
     const rowSursa = document.getElementById('include-sursa-row');
     rowSursa.style.opacity = modOrganizare === 'structura' ? '1' : '.3';

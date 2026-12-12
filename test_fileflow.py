@@ -275,6 +275,21 @@ class TestDataVideo(Baza):
             self.assertEqual(r["stats"]["fara_metadata"], nesigure)
             self.assertTrue(all("% sigură" in e["motiv"] for e in r["log"]))
 
+    def test_mod_an_aduna_tipurile_la_un_loc(self):
+        self.scrie("IMG_20200315.jpg"); self.scrie("alt/IMG_20200315.jpg", b"y")
+        self.video("VID_20200315.mp4", (2020, 3, 15))
+        self.video("fara.mp4")
+        initial = self.instantaneu()
+        kw = dict(metoda="m", mod_organizare="an", separa_fara_data=True)
+        dry, real = self.ruleaza(dry_run=True, **kw), self.ruleaza(**kw)
+        self.assertEqual([e["dest"] for e in dry["log"]], [e["dest"] for e in real["log"]])
+        luna = F.datetime(2020, 3, 15).strftime("2020/%m-%B/")
+        self.assertEqual(self.fisiere(self.d), sorted(
+            [luna + n for n in ("IMG_20200315.jpg", "IMG_20200315_1.jpg", "VID_20200315.mp4")]
+            + [F.FOLDER_FARA_METADATA + "/fara.mp4"]))
+        self.anuleaza()
+        self.assertEqual(self.instantaneu(), initial)
+
 
 @unittest.skipUnless(F.PIL_DISPONIBIL, "Pillow neinstalat")
 class TestMetadatePoze(Baza):
@@ -357,6 +372,13 @@ class TestGit(Baza):
                     self.assertEqual(set(omise), {"p/", "b.git/", "wt/"})
                     self.assertIn("3 fișiere", omise["p/"])
                 self.assertFalse([x for x in self.fisiere(self.d) if not x.startswith(("jpg/", "txt/"))])
+        self.assertEqual(self.arbore(self.s), ramase)
+
+    def test_mod_an_lasa_repo_ul_intreg(self):
+        self.repo("p"); ramase = self.arbore(self.s)
+        self.scrie("poza.jpg")
+        r = self.ruleaza(metoda="m", mod_organizare="an")
+        self.assertEqual(r["stats"]["procesat"], 1)
         self.assertEqual(self.arbore(self.s), ramase)
 
     def test_sursa_insasi_e_repo(self):

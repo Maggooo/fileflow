@@ -23,7 +23,7 @@ see [Getting started](#getting-started) below — it takes one command.
 ## What it does
 
 FileFlow scans a source folder and copies or moves its files into a destination
-folder, using whichever of the two organizing modes you pick:
+folder, using whichever of the three organizing modes you pick:
 
 **Extension / year / month** (default) — sorts files by type and date, using
 the file's actual creation date:
@@ -33,6 +33,17 @@ Source/                  Destination/
 ├── photo.jpg            ├── jpg/2024/03-March/photo.jpg
 ├── report.pdf            ├── pdf/2023/11-November/report.pdf
 └── clip.mp4              └── mp4/2024/01-January/clip.mp4
+```
+
+**Year / month** — sorts by date only, so photos and videos from the same trip
+stay together whatever their format:
+
+```
+Source/                  Destination/
+├── IMG_1.heic           └── 2024/03-March/
+├── IMG_2.jpg                ├── IMG_1.heic
+└── clip.mp4                 ├── IMG_2.jpg
+                             └── clip.mp4
 ```
 
 **Keep folder structure** — mirrors the source tree exactly, 1:1, with no
@@ -52,7 +63,7 @@ Source/                  Destination/
 
 - **Modern web UI** — opens automatically in your browser, no installation needed
 - **Copy or move** — choose what happens to the originals
-- **Two organizing modes** — sort by extension/year/month, or mirror the source folder structure exactly (empty folders included, optionally with the source folder itself), with no reorganizing
+- **Three organizing modes** — sort by extension/year/month, by year/month only, or mirror the source folder structure exactly (empty folders included, optionally with the source folder itself), with no reorganizing
 - **Scan & pick extensions** — click "Scanează sursa" to list every extension actually found in the source (with a file count for each) as clickable chips, instead of typing extensions by hand and risking a typo
 - **Filter by extension** — include only specific extensions or exclude others (e.g. `tmp log`); the chips above fill this in for you, but it stays editable as plain text too
 - **Delete small files** — configurable size threshold (e.g. under 50 KB), with optional backup
@@ -62,9 +73,9 @@ Source/                  Destination/
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
 - **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
 - **Date confidence score** — for photos and videos, the dates found in metadata and in the file name are checked against each other and the report shows how certain the result is: 100% when both agree, 80% metadata only, 70% file name confirmed by the file date, 60% file name only, 40% when they contradict each other, 20% when only the file date is left
-- **Separate untrustworthy dates** — optionally, photos and videos scoring under 50% go into `fara_metadata/<ext>` instead of being sorted into a month that may be wrong
+- **Separate untrustworthy dates** — optionally, photos and videos scoring under 50% go into `fara_metadata/<ext>` (just `fara_metadata/` in year/month mode) instead of being sorted into a month that may be wrong
 - **Safe copies** — checks free space before starting (except when skipping duplicates, where the needed size isn't known in advance), and a copy that fails midway doesn't leave a truncated file behind
-- **Git repositories stay intact** — extension/year/month mode leaves any folder containing a git repo in place instead of scattering its files (use folder-structure mode to move one), and "delete small files" never touches files inside a repo
+- **Git repositories stay intact** — the two date-based modes leave any folder containing a git repo in place instead of scattering its files (use folder-structure mode to move one), and "delete small files" never touches files inside a repo
 - **Undo** — every move or delete is journaled to `~/.fileflow/jurnale/` before it happens, so a run can be reverted from the UI, even after a restart or crash. Undo never overwrites existing files and can be resumed. Copies are not journaled (the originals are untouched), and small files deleted without backup cannot be recovered
 - **Interactive report** — filterable and sortable table of all operations performed
 - **Zero dependencies** — uses only the Python standard library
