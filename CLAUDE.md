@@ -13,7 +13,8 @@ Opens `http://127.0.0.1:7491` automatically. Ctrl+C to stop.
 
 ## Structure
 
-Everything lives in [fileflow.py](fileflow.py) — there is no other source file:
+Everything lives in [fileflow.py](fileflow.py) — there is no other source file
+besides the tests in [test_fileflow.py](test_fileflow.py):
 
 - **Organizing logic** (`organizeaza`, `obtine_data_creare`, `hash_fisier`,
   `rezolva_conflict`, `colecteaza_fisiere`) — pure functions, no server
@@ -64,7 +65,11 @@ Everything lives in [fileflow.py](fileflow.py) — there is no other source file
 
 ## Testing changes
 
-There's no test suite. Verify manually:
+Run `python3 -m unittest` (stdlib only; works in temp folders with `HOME` and
+the journal folder redirected, so it never touches real files). Add a test for
+any change to moving, deleting, dedup or undo behavior.
+
+The frontend has no automated tests. Verify it manually:
 1. Run `python3 fileflow.py`, use the UI against a scratch source/destination
    folder.
 2. Check `dry_run` mode reflects exactly what a real run would do.

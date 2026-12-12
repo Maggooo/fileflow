@@ -56,7 +56,7 @@ Source/                  Destination/
 - **Scan & pick extensions** — click "Scanează sursa" to list every extension actually found in the source (with a file count for each) as clickable chips, instead of typing extensions by hand and risking a typo
 - **Filter by extension** — include only specific extensions or exclude others (e.g. `tmp log`); the chips above fill this in for you, but it stays editable as plain text too
 - **Delete small files** — configurable size threshold (e.g. under 50 KB), with optional backup
-- **Duplicate detection** — by file content (BLAKE2 hash); only files with matching sizes are hashed, so large collections scan fast
+- **Duplicate detection** — by file content (BLAKE2 hash), both within the source and against files already in the destination, so repeated runs only add what's new; only files with matching sizes are hashed, so large collections scan fast
 - **Filename conflict resolution** — automatically appends a suffix if the file already exists
 - **Dry-run mode** — full simulation with no actual changes made, including conflict-suffix previews
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
@@ -126,6 +126,7 @@ If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the E
 ```
 fileflow/
 ├── fileflow.py   # everything — server + logic + UI
+├── test_fileflow.py   # tests — python3 -m unittest
 ├── docs/
 │   └── screenshot-1.png
 ├── README.md

@@ -146,6 +146,27 @@ def foldere_goale(src):
         dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
     return out
 
+def marimi_destinatie(dest, src):
+    """{marime: [cai]} pentru fisierele aflate deja in destinatie."""
+    out = {}
+    stat_src = os.stat(src)
+    for r, dirs, fs in os.walk(dest):
+        try:
+            # Sursa poate fi in interiorul destinatiei — altfel fiecare fisier
+            # ar fi "duplicatul" lui insusi si nu s-ar mai procesa nimic
+            if os.path.samestat(os.stat(r), stat_src):
+                dirs[:] = []
+                continue
+        except OSError: continue
+        dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
+        for f in fs:
+            cale = os.path.join(r, f)
+            # un link nu e o copie reala (poate duce chiar inapoi in sursa)
+            if os.path.islink(cale) or not os.path.isfile(cale): continue
+            try:    out.setdefault(os.path.getsize(cale), []).append(cale)
+            except OSError: pass
+    return out
+
 def baza_structura(sursa, dest, include_sursa):
     # Radacina sub care modul "structura" reproduce arborele sursei
     return os.path.join(dest, os.path.basename(os.path.abspath(sursa))) if include_sursa else dest
@@ -322,7 +343,9 @@ def organizeaza(cfg, progress_cb, stop_event=None):
 
     # Doar fisierele cu marime comuna pot fi duplicate — restul nu se hash-uiesc
     marimi = Counter()
+    in_dest, hashuri_dest = {}, {}  # ce exista in destinatie dinainte de rulare
     if omit_dup:
+        in_dest = marimi_destinatie(dest, src)
         for c in fisiere:
             try:    marimi[os.path.getsize(c)] += 1
             except OSError: pass
@@ -393,9 +416,20 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             continue
 
         # 3. Duplicate (hash doar daca alt fisier are exact aceeasi marime)
-        if omit_dup and marimi[marime_b] > 1:
+        if omit_dup and (marimi[marime_b] > 1 or marime_b in in_dest):
+            # Cele din destinatie cu marimea asta se hash-uiesc o singura data; cheia
+            # ramane (lista goala), ca si urmatoarele fisiere sa fie comparate
+            if marime_b in in_dest:
+                for c in in_dest[marime_b]:
+                    try:    hashuri_dest.setdefault(hash_fisier(c), c)
+                    except OSError: pass
+                in_dest[marime_b] = []
             try:
                 h = hash_fisier(cale)
+                if h in hashuri_dest:
+                    orig = os.path.relpath(hashuri_dest[h], dest)
+                    inregistreaza(entry, "duplicat", "duplicate", motiv=f"există deja în destinație: '{orig}'")
+                    continue
                 if h in hashuri:
                     orig = os.path.basename(hashuri[h])
                     inregistreaza(entry, "duplicat", "duplicate", motiv=f"egal cu '{orig}'")
@@ -843,7 +877,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row">
         <div>
           <div class="switch-label">Omite duplicate</div>
-          <div class="switch-sub">detectare prin hash de conținut (BLAKE2)</div>
+          <div class="switch-sub">după conținut (BLAKE2), în sursă și față de ce e deja în destinație</div>
         </div>
         <label class="switch"><input type="checkbox" id="omit_duplicate"><span class="slider"></span></label>
       </div>

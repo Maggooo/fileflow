@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""
+Teste pentru FileFlow — doar biblioteca standard.
+Ruleaza: python3 -m unittest
+
+Fiecare test lucreaza intr-un folder temporar propriu, cu HOME si jurnalele
+redirectionate acolo: nu ating niciodata fisierele sau jurnalele reale.
+"""
+
+import json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import urllib.error, urllib.parse, urllib.request
+from unittest import mock
+
+import fileflow as F
+
+MARE = b"x" * 99999  # peste pragul implicit de 50 KB
+FARA_LINKURI = os.name == "nt"  # pe Windows linkurile cer drepturi speciale
+
+
+class Baza(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="fileflow_test_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.s, self.d = os.path.join(self.tmp, "s"), os.path.join(self.tmp, "d")
+        self.home = os.path.join(self.tmp, "home")
+        self.jurnale = os.path.join(self.home, F.FOLDER_STARE, "jurnale")
+        os.makedirs(self.s)
+        os.makedirs(self.home)
+        for p in (mock.patch.object(F, "FOLDER_JURNALE", self.jurnale),
+                  mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def scrie(self, rel, continut=b"x", baza=None):
+        cale = os.path.join(baza or self.s, *rel.split("/"))
+        os.makedirs(os.path.dirname(cale), exist_ok=True)
+        with open(cale, "wb") as f: f.write(continut)
+        return cale
+
+    def citeste(self, rel, baza=None):
+        with open(os.path.join(baza or self.s, rel), "rb") as f: return f.read()
+
+    def cfg(self, **kw):
+        return {"sursa": self.s, "destinatie": self.d, "metoda": "c", **kw}
+
+    def ruleaza(self, **kw):
+        cfg = self.cfg(**kw)
+        self.assertIsNone(F.valideaza_cfg(cfg))
+        return F.organizeaza(cfg, lambda *a: None)
+
+    def anuleaza(self, stop=None):
+        return F.anuleaza(F.lista_jurnale()[0]["id"], lambda *a: None, stop)
+
+    @staticmethod
+    def arbore(baza):
+        """Toate fisierele si folderele (cu / la final), relativ la baza."""
+        return sorted(
+            os.path.relpath(os.path.join(r, n), baza).replace(os.sep, "/") + ("/" if n in ds else "")
+            for r, ds, fs in os.walk(baza) for n in ds + fs)
+
+    def fisiere(self, baza):
+        return [x for x in self.arbore(baza) if not x.endswith("/")]
+
+    def instantaneu(self):
+        out = {}
+        for r, _, fs in os.walk(self.s):
+            for n in fs:
+                c = os.path.join(r, n)
+                with open(c, "rb") as f: out[c] = (f.read(), os.stat(c).st_mtime_ns)
+        return out
+
+
+class TestFiltre(Baza):
+    def test_forme_de_extensie(self):
+        for text in (".tmp", "TMP", "*.tmp", "log,tmp", "log;.TMP", "tmp"):
+            self.assertIn("tmp", F.parseaza_extensii(text), text)
+
+    def test_exclus_nu_e_atins(self):
+        self.scrie("a.db")
+        self.ruleaza(ext_exclude=".db", sterge_mici=True, metoda="m")
+        self.assertEqual(self.fisiere(self.s), ["a.db"])
+
+    def test_include(self):
+        self.scrie("a.TXT"); self.scrie("b.pdf"); self.scrie("fara")
+        r = self.ruleaza(ext_include=".txt fara_extensie")
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["omis_ext"]), (2, 1))
+
+
+class TestValidare(Baza):
+    def eroare(self, **kw): return F.valideaza_cfg(self.cfg(**kw))
+
+    def test_destinatie_in_sursa(self):
+        self.assertTrue(self.eroare(destinatie=self.s))
+        self.assertTrue(self.eroare(destinatie=os.path.join(self.s, "in")))
+        self.assertTrue(self.eroare(sursa=os.path.abspath(os.sep)))
+        self.assertIsNone(self.eroare(destinatie=self.s + "2"))
+
+    @unittest.skipIf(FARA_LINKURI, "linkuri simbolice")
+    def test_destinatie_symlink_in_sursa(self):
+        os.makedirs(os.path.join(self.s, "in"))
+        os.symlink(os.path.join(self.s, "in"), self.d)
+        self.assertTrue(self.eroare())
+
+    def test_include_sursa_peste_ea_insasi(self):
+        kw = dict(destinatie=self.tmp, mod_organizare="structura")
+        self.assertIsNone(self.eroare(**kw))
+        self.assertTrue(self.eroare(include_sursa=True, **kw))
+
+    def test_tilda(self):
+        self.scrie("a.txt")
+        self.ruleaza(destinatie="~/Org")
+        self.assertEqual(len(self.fisiere(os.path.join(self.home, "Org"))), 1)
+
+
+class TestRobustete(Baza):
+    def test_backup_esuat_nu_sterge(self):
+        self.scrie("mare.txt", MARE); self.scrie("mic.txt")
+        self.scrie(F.FOLDER_BACKUP)  # un fisier ocupa numele folderului de backup
+        r = self.ruleaza(sterge_mici=True, backup_mici=True)
+        self.assertEqual(r["stats"]["procesat"], 1)
+        self.assertIn("mic.txt", self.fisiere(self.s))
+
+    @unittest.skipIf(FARA_LINKURI, "linkuri simbolice")
+    def test_linkuri(self):
+        self.scrie("a.txt"); self.scrie("tinta.bin", baza=self.tmp)
+        os.symlink("../tinta.bin", os.path.join(self.s, "l.bin"))
+        os.symlink("/nu/exista", os.path.join(self.s, "rupt"))
+        r = self.ruleaza()
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["erori"]), (2, 1))
+        shutil.rmtree(self.d)
+        r = self.ruleaza(metoda="m")
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["erori"]), (1, 0))
+        self.ruleaza(sterge_mici=True)
+        self.assertEqual(sorted(os.listdir(self.s)), ["l.bin", "rupt"])
+
+    def test_conflict_de_nume(self):
+        self.scrie("1/a.txt", b"1"); self.scrie("2/a.txt", b"2")
+        dry, real = self.ruleaza(dry_run=True), self.ruleaza()
+        self.assertEqual([e["dest"] for e in dry["log"]], [e["dest"] for e in real["log"]])
+        self.assertEqual(len(self.fisiere(self.d)), 2)
+
+
+class TestStructura(Baza):
+    def date(self):
+        self.scrie("a.txt"); self.scrie("P/q/p.jpg"); self.scrie("proiect/.git/HEAD")
+        os.makedirs(os.path.join(self.s, "gol", "sub"))
+        return self.arbore(self.s)
+
+    def test_arbore_identic_si_dry_run(self):
+        for include in (False, True):
+            for metoda in "cm":
+                with self.subTest(include=include, metoda=metoda):
+                    shutil.rmtree(self.s); os.makedirs(self.s)
+                    shutil.rmtree(self.d, ignore_errors=True)
+                    initial = self.date()
+                    kw = dict(metoda=metoda, include_sursa=include, mod_organizare="structura")
+                    dry = self.ruleaza(dry_run=True, **kw)
+                    self.assertEqual(self.arbore(self.s), initial)
+                    self.assertFalse(os.path.exists(self.d))
+                    real = self.ruleaza(**kw)
+                    self.assertEqual(self.arbore(os.path.join(self.d, "s") if include else self.d), initial)
+                    self.assertEqual(self.arbore(self.s), [] if metoda == "m" else initial)
+                    self.assertEqual([e["dest"] for e in dry["log"]], [e["dest"] for e in real["log"]])
+
+    def test_folder_gol_imposibil_ramane_in_sursa(self):
+        os.makedirs(os.path.join(self.s, "gol")); self.scrie("gol", baza=self.d)
+        r = self.ruleaza(metoda="m", mod_organizare="structura")
+        self.assertEqual(r["stats"]["erori"], 1)
+        self.assertEqual(self.arbore(self.s), ["gol/"])
+
+
+class TestDuplicate(Baza):
+    def test_in_sursa(self):
+        self.scrie("a.txt", b"1"); self.scrie("z/b.txt", b"1"); self.scrie("c.txt", b"2")
+        r = self.ruleaza(omit_duplicate=True)
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["duplicate"]), (2, 1))
+
+    def test_rulare_repetata_adauga_doar_ce_e_nou(self):
+        for mod in ("ext", "structura"):
+            with self.subTest(mod=mod):
+                shutil.rmtree(self.d, ignore_errors=True)
+                shutil.rmtree(self.s); os.makedirs(self.s)
+                self.scrie("a.txt", b"unu"); self.scrie("b.txt", b"doi2")
+                kw = dict(omit_duplicate=True, mod_organizare=mod)
+                self.ruleaza(**kw)
+                self.scrie("nou.txt", b"trei")  # aceeasi marime ca b.txt, alt continut
+                dry, r = self.ruleaza(dry_run=True, **kw), self.ruleaza(**kw)
+                self.assertEqual(dry["stats"], r["stats"])
+                self.assertEqual((r["stats"]["procesat"], r["stats"]["duplicate"]), (1, 2))
+                self.assertEqual(len(self.fisiere(self.d)), 3)
+
+    def test_mai_multe_cu_aceeasi_marime(self):
+        self.scrie("x/1.txt", b"1", self.d); self.scrie("x/2.txt", b"2", self.d)
+        for n in "123": self.scrie(n + ".txt", n.encode())
+        r = self.ruleaza(omit_duplicate=True)
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["duplicate"]), (1, 2))
+
+    def test_la_mutare_duplicatul_ramane_in_sursa(self):
+        self.scrie("a.txt", b"1"); self.scrie("vechi.txt", b"1", self.d)
+        r = self.ruleaza(omit_duplicate=True, metoda="m")
+        self.assertIn("vechi.txt", r["log"][0]["motiv"])
+        self.assertEqual(self.fisiere(self.s), ["a.txt"])
+
+    def test_sursa_in_interiorul_destinatiei(self):
+        self.scrie("a.txt", b"1"); self.scrie("z/b.txt", b"2")
+        r = self.ruleaza(omit_duplicate=True, destinatie=self.tmp, metoda="m")
+        self.assertEqual((r["stats"]["procesat"], r["stats"]["duplicate"]), (2, 0))
+
+    @unittest.skipIf(FARA_LINKURI, "linkuri simbolice")
+    def test_link_din_destinatie_nu_e_copie(self):
+        a = self.scrie("a.txt", b"1"); os.makedirs(self.d)
+        os.symlink(a, os.path.join(self.d, "link.txt"))
+        self.assertEqual(self.ruleaza(omit_duplicate=True)["stats"]["procesat"], 1)
+
+    def test_fara_optiune_se_copiaza_din_nou(self):
+        self.scrie("a.txt"); self.ruleaza(); self.ruleaza()
+        self.assertEqual(len(self.fisiere(self.d)), 2)
+
+
+class TestUndo(Baza):
+    def test_mutare_si_anulare(self):
+        for mod in ("ext", "structura"):
+            with self.subTest(mod=mod):
+                self.scrie("a.txt", b"1"); self.scrie("z/a.txt", b"2"); self.scrie("z/ă „x”.jpg")
+                os.makedirs(os.path.join(self.s, "gol", "sub"), exist_ok=True)
+                inainte, arbore = self.instantaneu(), self.arbore(self.s)
+                self.ruleaza(metoda="m", mod_organizare=mod)
+                self.assertEqual(self.arbore(self.s), [])
+                self.assertEqual(self.anuleaza()["stats"]["erori"], 0)
+                self.assertEqual((self.instantaneu(), self.arbore(self.s)), (inainte, arbore))
+                self.assertEqual((os.listdir(self.d), F.lista_jurnale()), ([], []))
+
+    def test_backup(self):
+        self.scrie("mic.txt")
+        self.ruleaza(sterge_mici=True, backup_mici=True)
+        self.anuleaza()
+        self.assertEqual(self.arbore(self.s), ["mic.txt"])
+
+    def test_fara_jurnal_la_copiere_si_dry_run(self):
+        self.scrie("a.txt"); self.ruleaza(); self.ruleaza(metoda="m", dry_run=True)
+        self.assertFalse(os.path.exists(self.jurnale))
+
+    def test_nu_suprascrie_si_se_reia(self):
+        self.scrie("a.txt", b"vechi"); self.scrie("b.txt")
+        self.ruleaza(metoda="m")
+        nou = self.scrie("a.txt", b"nou")
+        self.assertEqual(self.anuleaza()["stats"]["erori"], 1)
+        self.assertEqual(self.citeste("a.txt"), b"nou")
+        os.remove(nou)
+        self.anuleaza()
+        self.assertEqual(self.citeste("a.txt"), b"vechi")
+
+    def test_jurnal_imposibil_nu_muta_nimic(self):
+        self.scrie("a.txt"); self.scrie("jurnale", baza=os.path.dirname(self.jurnale))
+        self.assertEqual(self.ruleaza(metoda="m")["stats"]["erori"], 1)
+        self.assertEqual(self.fisiere(self.s), ["a.txt"])
+
+    def test_sursa_disparuta(self):
+        self.scrie("a.txt"); self.ruleaza(metoda="m"); os.rmdir(self.s)
+        with self.assertRaises(ValueError): self.anuleaza()
+
+    def test_oprire_si_rand_trunchiat(self):
+        self.scrie("a.txt"); self.scrie("b.txt"); self.ruleaza(metoda="m")
+        stop = threading.Event(); stop.set()
+        self.assertTrue(self.anuleaza(stop)["oprit"])
+        with open(os.path.join(self.jurnale, os.listdir(self.jurnale)[0]), "a") as f:
+            f.write('{"id": 2, "op": "inch')
+        self.anuleaza()
+        self.assertEqual(self.fisiere(self.s), ["a.txt", "b.txt"])
+
+    def test_jurnalul_din_sursa_nu_se_muta(self):
+        self.scrie("a.txt", baza=self.home)
+        self.ruleaza(sursa=self.home, metoda="m"); self.ruleaza(sursa=self.home, metoda="m")
+        self.assertEqual(len(os.listdir(self.jurnale)), 1)
+
+    def test_proces_omorat_la_mijloc(self):
+        for i in range(3000): self.scrie(f"{i % 50}/f{i}.txt", str(i).encode())
+        inainte = self.instantaneu()
+        cod = ("import sys, fileflow as F; F.FOLDER_JURNALE = sys.argv[3]\n"
+               "F.organizeaza({'sursa': sys.argv[1], 'destinatie': sys.argv[2], 'metoda': 'm'},"
+               " lambda *a: None)")
+        p = subprocess.Popen([sys.executable, "-c", cod, self.s, self.d, self.jurnale],
+                             cwd=os.path.dirname(os.path.abspath(F.__file__)))
+        limita = time.time() + 30
+        while len(self.fisiere(self.d)) < 100 and p.poll() is None and time.time() < limita:
+            time.sleep(0.002)
+        p.kill(); p.wait()
+        self.assertGreater(len(self.fisiere(self.d)), 0)
+        self.anuleaza()
+        self.assertEqual(self.instantaneu(), inainte)
+
+
+class TestServer(Baza):
+    def setUp(self):
+        super().setUp()
+        self.server = F.ThreadingHTTPServer(("127.0.0.1", 0), F.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def cere(self, ruta, date=None, **antete):
+        """Intoarce (cod, corp)."""
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}{ruta}",
+            data=None if date is None else json.dumps(date).encode(),
+            headers={"X-FileFlow-Token": F.TOKEN, **antete})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r: return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e: return e.code, e.read()
+
+    def asteapta(self):
+        limita = time.time() + 10
+        while time.time() < limita:
+            d = json.loads(self.cere("/progress")[1])
+            if not d["running"]: return d["result"]
+            time.sleep(0.02)
+        self.fail("jobul nu s-a terminat")
+
+    def test_token_si_host(self):
+        fals = {"X-FileFlow-Token": "x"}
+        for ruta, date in (("/scaneaza?sursa=/", None), ("/jurnale", None),
+                           ("/start", {}), ("/undo", {}), ("/stop", {})):
+            self.assertEqual(self.cere(ruta, date, **fals)[0], 403, ruta)
+        self.assertEqual(self.cere("/", Host="rau.example")[0], 403)
+
+    def test_flux_complet(self):
+        self.scrie("a.txt")
+        cod, corp = self.cere("/scaneaza?sursa=" + urllib.parse.quote(self.s))
+        self.assertEqual((cod, json.loads(corp)["extensii"]), (200, [{"ext": "txt", "nr": 1}]))
+        self.assertEqual(self.cere("/start", self.cfg(metoda="m"))[0], 200)
+        self.assertEqual(self.asteapta()["stats"]["procesat"], 1)
+        jurnale = json.loads(self.cere("/jurnale")[1])
+        self.assertEqual(self.cere("/undo", {"id": "../../x"})[0], 400)
+        self.assertEqual(self.cere("/undo", {"id": jurnale[0]["id"]})[0], 200)
+        self.assertEqual(self.asteapta()["stats"]["procesat"], 1)
+        self.assertEqual(self.fisiere(self.s), ["a.txt"])
+
+
+if __name__ == "__main__":
+    unittest.main()
