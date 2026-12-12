@@ -220,6 +220,31 @@ class TestDataDinNume(Baza):
                      "20990101", "18500101", "2024-0315", "poza 2024"):
             self.assertIsNone(F.data_din_nume(nume), nume)
 
+    def test_anul_la_final(self):
+        for nume in ("15-03-2020", "poza 15.03.2020", "03_15_2020"):
+            self.assertEqual(F.data_din_nume(nume), F.datetime(2020, 3, 15), nume)
+        self.assertEqual(F.data_din_nume("05-05-2020"), F.datetime(2020, 5, 5))
+        for nume in ("03-04-2020", "15-03_2020", "45-03-2020", "115-03-2020", "15-03-20201"):
+            self.assertIsNone(F.data_din_nume(nume), nume)
+
+    def test_milisecunde(self):
+        for nume in ("FB_IMG_1584267000000", "1584267000000", "1584267000000_2"):
+            self.assertEqual(F.data_din_milisecunde(nume), F.datetime.fromtimestamp(1584267000), nume)
+        for nume in ("FB_IMG_158426700000", "FB_IMG_15842670000001", "1999999999999", "x 1 1584267000000"):
+            self.assertIsNone(F.data_din_milisecunde(nume), nume)
+
+    def test_data_din_folder(self):
+        def data(rel): return F.data_din_folder(os.path.join(self.s, *rel.split("/")), self.s)
+        for rel in ("2020-03 Grecia/a.jpg", "2020_03/alte/a.jpg", "2019-01/2020.03/a.jpg"):
+            self.assertEqual(data(rel), F.datetime(2020, 3, 1), rel)
+        self.assertEqual(data("2020-03-15 munte/a.jpg"), F.datetime(2020, 3, 15))
+        for rel in ("a.jpg", "Grecia 2020/a.jpg", "2019-2020/a.jpg", "2020-13/a.jpg", "2099-01/a.jpg"):
+            self.assertIsNone(data(rel), rel)
+        # numele sursei conteaza, ce e deasupra ei nu
+        sus = os.path.join(self.s, "2020-03", "x")
+        self.assertIsNone(F.data_din_folder(os.path.join(sus, "a.jpg"), sus))
+        self.assertIsNotNone(F.data_din_folder(os.path.join(sus, "a.jpg"), os.path.dirname(sus)))
+
     def test_folosita_doar_la_poze_si_marcheaza_data_sigura(self):
         self.scrie("IMG-20200315-WA1.jpg"); self.scrie("IMG_1.jpg"); self.scrie("f_20200315.pdf")
         r = self.ruleaza(separa_fara_data=True)
@@ -243,8 +268,26 @@ class TestDataVideo(Baza):
         return cale
 
     def verifica(self, cale, asteptat, incredere):
-        data, gasit, _ = F.obtine_data_creare(cale)
+        data, gasit, _ = F.obtine_data_creare(cale, self.s)
         self.assertEqual(((data.year, data.month, data.day), gasit), (asteptat, incredere), cale)
+
+    def test_folderul_confirma_sau_completeaza(self):
+        martie, iunie = (2020, 3, 15), (2021, 6, 1)
+        f = "2020-03 Grecia/"
+        self.verifica(self.video(f + "a.mp4"), (2020, 3, 1), 55)
+        self.verifica(self.video(f + "b.mp4", martie), martie, 90)
+        self.verifica(self.video(f + "VID_20200315.mkv"), martie, 70)
+        self.verifica(self.video(f + "FB_VID_1584267000000.mkv"), martie, 60)
+        # nu rastoarna o sursa mai buna
+        self.verifica(self.video(f + "c.mp4", iunie), iunie, 60)
+        self.verifica(self.video(f + "VID_20210601.mkv"), iunie, 55)
+        self.verifica(self.video("2021-06/FB_VID_1584267000000.mkv"), martie, 45)
+        # dar departajeaza doua surse care se contrazic
+        self.verifica(self.video(f + "VID_20210601_1.mp4", martie), martie, 70)
+        self.verifica(self.video("2021-06/VID_20210601_1.mp4", martie), iunie, 70)
+        # fisier mai vechi decat folderul: folderul e un backup
+        if not hasattr(os.stat(self.s), "st_birthtime"):
+            self.verifica(self.video("backup 2021-06-01/d.mp4", modificat=martie), martie, 20)
 
     def test_incredere_dupa_surse(self):
         martie, iunie = (2020, 3, 15), (2021, 6, 1)
@@ -340,9 +383,22 @@ class TestMetadatePoze(Baza):
 
     def test_data_invalida_trece_la_sursa_urmatoare(self):
         zero = "0000:00:00 00:00:00"
-        self.verifica(self.poza("a.jpg", original=zero, modificat="2013:01:02 00:00:00"), 2013, 1, 2)
         self.verifica(self.poza("b.jpg", self.ATRIBUT.format("2015-05"), zero), 2015, 5, 1)
         self.verifica(self.poza("IMG_20200304.jpg", self.ATRIBUT.format("aiurea"), zero), 2020, 3, 4)
+
+    def test_data_modificarii_sau_a_importului_e_slaba(self):
+        import_ = '<rdf:Description xmlns:x1="u" x1:DateAcquired="2013-01-02"/>'
+        os.makedirs(os.path.join(self.s, "2013-01 schi"))
+        for kw in (dict(modificat="2013:01:02 00:00:00"), dict(xmp=import_)):
+            for nume, asteptat, incredere in (
+                    ("a.jpg", (2013, 1, 2), 45), ("IMG_20130102.jpg", (2013, 1, 2), 100),
+                    ("IMG_20100506.jpg", (2010, 5, 6), 60), ("2013-01 schi/a.jpg", (2013, 1, 2), 70)):
+                with self.subTest(nume=nume, **kw):
+                    data, gasit, _ = F.obtine_data_creare(self.poza(nume, **kw), self.s)
+                    self.assertEqual((data, gasit), (F.datetime(*asteptat), incredere))
+        # data fotografierii din XMP bate data modificarii din EXIF
+        self.verifica(self.poza("b.jpg", self.ATRIBUT.format("2010-05-06"),
+                                modificat="2013:01:02 00:00:00"), 2010, 5, 6)
 
     def test_fara_nicio_data_e_incerta(self):
         self.assertLess(F.obtine_data_creare(self.poza("a.jpg"))[1], F.PRAG_INCREDERE)

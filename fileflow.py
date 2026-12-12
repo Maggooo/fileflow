@@ -63,8 +63,11 @@ def citeste_data(text):
     except ValueError: return None
 
 def data_exif(cale):
+    """Intoarce (data fotografierii, data slaba) din EXIF/XMP, oricare None.
+    Data slaba = a ultimei modificari sau a importului, nu a fotografierii."""
     if not PIL_DISPONIBIL:
-        return None
+        return None, None
+    slaba = None
     try:
         with Image.open(cale) as img:
             try:
@@ -73,24 +76,27 @@ def data_exif(cale):
                 # dedicat Exif, accesibil separat prin get_ifd — altfel nu e vazut
                 # niciodata, indiferent cate poze au de fapt data corecta in EXIF.
                 sub  = exif.get_ifd(EXIF_SUBIFD)
-                data = citeste_data(sub.get(TAG_DATETIME_ORIGINAL)) \
-                    or citeste_data(sub.get(TAG_DATETIME_DIGITIZED)) \
-                    or citeste_data(exif.get(TAG_DATETIME))
+                slaba = citeste_data(exif.get(TAG_DATETIME))
+                data  = citeste_data(sub.get(TAG_DATETIME_ORIGINAL)) \
+                    or citeste_data(sub.get(TAG_DATETIME_DIGITIZED))
                 if data:
-                    return data
+                    return data, None
             except Exception:
                 pass  # EXIF corupt — XMP-ul poate fi totusi bun
             # Fara data in EXIF (sau fara EXIF deloc) — incearca pachetul XMP,
             # scris separat de unele unelte (ex. Windows Photo Gallery).
-            return data_xmp(img)
+            data, slaba_xmp = data_xmp(img)
+            return data, slaba or slaba_xmp
     except Exception:
         pass
-    return None
+    return None, slaba
 
 XMP_SEMNATURA = b"http://ns.adobe.com/xap/1.0/"
 # ordine de incredere, cel mai apropiat de momentul capturii primul —
-# unele unelte (ex. Windows Photo Gallery) scriu doar DateAcquired
-CAMPURI_DATA_XMP = ("DateTimeOriginal", "DateCreated", "CreateDate", "DateAcquired")
+# unele unelte (ex. Windows Photo Gallery) scriu doar DateAcquired, care poate
+# fi insa data importului in calculator — de aceea e data slaba
+CAMPURI_DATA_XMP = ("DateTimeOriginal", "DateCreated", "CreateDate")
+CAMP_SLAB_XMP    = "DateAcquired"
 
 def pachet_xmp(img):
     # "xmp" la JPEG/WebP/TIFF/HEIC; cheia lunga e numele blocului text din PNG
@@ -105,25 +111,26 @@ def pachet_xmp(img):
     return None
 
 def data_xmp(img):
+    """(data, data slaba), ca la data_exif."""
     # Pillow are Image.getxmp(), dar necesita pachetul optional defusedxml
     # (altfel intoarce mut {}) — parsam noi pachetul XMP brut cu stdlib,
     # ca sa nu adaugam o dependinta noua doar pentru un fallback de data.
     brut = pachet_xmp(img)
     if not brut:
-        return None
+        return None, None
     try:
         radacina = ET.fromstring(brut.strip(b"\x00 \r\n\t"))
     except ET.ParseError:
-        return None
+        return None, None
     valori = {}
     for el in radacina.iter():
         # Aceeasi data poate fi element (<xmp:CreateDate>...) sau atribut
         # (<rdf:Description xmp:CreateDate="...">), dupa unealta care a scris-o
         for nume, text in [(el.tag, el.text), *el.attrib.items()]:
             nume = nume.rsplit('}', 1)[-1]  # scoate namespace-ul Clark {uri}Nume
-            if nume in CAMPURI_DATA_XMP and citeste_data(text):
+            if nume in (*CAMPURI_DATA_XMP, CAMP_SLAB_XMP) and citeste_data(text):
                 valori.setdefault(nume, citeste_data(text))
-    return next((valori[c] for c in CAMPURI_DATA_XMP if c in valori), None)
+    return next((valori[c] for c in CAMPURI_DATA_XMP if c in valori), None), valori.get(CAMP_SLAB_XMP)
 
 # AAAALLZZ sau AAAA-LL-ZZ (si cu _ . spatiu), optional urmat lipit de ora HHMMSS:
 # IMG-20240315-WA0001, PXL_20240315_101112, "WhatsApp Image 2024-03-15 at 10.11".
@@ -131,13 +138,44 @@ def data_xmp(img):
 DATA_IN_NUME = re.compile(
     r"(?<!\d)((?:19|20)\d\d)([-_. ]?)(\d\d)\2(\d\d)(?=\D|$|\d{6}(?!\d))")
 
+# 15-03-2020, 15.03.2020 — anul la final
+DATA_INVERSA_IN_NUME = re.compile(r"(?<!\d)(\d\d)([-_.])(\d\d)\2((?:19|20)\d\d)(?!\d)")
+# FB_IMG_1584267000000, 1584267000000 — milisecunde de la 1970, la inceputul numelui
+MILISECUNDE_IN_NUME  = re.compile(r"[A-Za-z_-]*(1\d{12})(?!\d)")
+# "2020-03 Grecia" — doar an si luna, cautat numai in numele folderelor
+LUNA_IN_FOLDER       = re.compile(r"(?<!\d)((?:19|20)\d\d)[-_.](0[1-9]|1[0-2])(?![-_.]?\d)")
+
 def data_din_nume(nume):
-    for m in DATA_IN_NUME.finditer(nume):
-        try: data = datetime(int(m[1]), int(m[3]), int(m[4]))
+    candidati = [(m[1], m[3], m[4]) for m in DATA_IN_NUME.finditer(nume)]
+    for m in DATA_INVERSA_IN_NUME.finditer(nume):
+        zi, luna = m[1], m[3]
+        if int(luna) > 12:                   zi, luna = luna, zi  # 03-15-2020, format american
+        elif int(zi) <= 12 and zi != luna:   continue  # 03-04-2020: martie sau aprilie?
+        candidati.append((m[4], luna, zi))
+    for an, luna, zi in candidati:
+        try: data = datetime(int(an), int(luna), int(zi))
         except ValueError: continue  # ex. luna 13 — nu e o data
         if data <= datetime.now():
             return data
     return None
+
+def data_din_milisecunde(nume):
+    m = MILISECUNDE_IN_NUME.match(nume)
+    data = datetime.fromtimestamp(int(m[1]) // 1000) if m else None
+    return data if data and data <= datetime.now() else None
+
+def data_din_folder(cale, sursa):
+    """Inceputul perioadei din numele celui mai apropiat folder datat, pana la sursa
+    inclusiv (mai sus nu: ar fi nume care nu tin de ce s-a ales, ex. un backup)."""
+    folder, baza = os.path.dirname(os.path.abspath(cale)), os.path.abspath(sursa)
+    while True:
+        nume = os.path.basename(folder)
+        data = data_din_nume(nume)
+        luna = LUNA_IN_FOLDER.search(nume)
+        if not data and luna: data = datetime(int(luna[1]), int(luna[2]), 1)
+        if data and data <= datetime.now(): return data
+        if folder == baza or os.path.dirname(folder) == folder: return None
+        folder = os.path.dirname(folder)
 
 EXTENSII_MP4   = {"mp4", "mov", "m4v", "3gp"}  # data inregistrarii e in atomul moov/mvhd
 EXTENSII_VIDEO = EXTENSII_MP4 | {"mkv", "avi", "webm", "mts", "m2ts", "wmv", "mpg", "mpeg"}
@@ -171,10 +209,12 @@ def data_mp4(cale):
 
 PRAG_INCREDERE = 50  # sub atat, data e "nesigura"
 
-def obtine_data_creare(cale):
+def obtine_data_creare(cale, sursa=None):
     """Intoarce (data, incredere, explicatie) — increderea e 0-100, dupa cate surse
     independente confirma data. None = alt tip decat poza/video: acolo nu exista
-    decat data fisierului, deci nu e nimic de confruntat."""
+    decat data fisierului, deci nu e nimic de confruntat.
+    Numele folderelor (pana la `sursa`) doar confirma sau completeaza: nu rastoarna
+    data fotografierii sau pe cea din nume."""
     nume, ext = os.path.splitext(os.path.basename(cale))
     ext    = ext.lower().lstrip('.')
     s      = os.stat(cale)
@@ -183,25 +223,48 @@ def obtine_data_creare(cale):
     if not e_poza and ext not in EXTENSII_VIDEO:
         return fisier, None, ""
 
-    din_nume = data_din_nume(nume)
-    if e_poza: meta = data_exif(cale)
+    # data modificarii, nu a crearii: ea se pastreaza la copiere
+    modificat = datetime.fromtimestamp(s.st_mtime)
+    din_nume  = data_din_nume(nume)
+    slaba     = None
+    if e_poza: meta, slaba = data_exif(cale)
     else:      meta = data_mp4(cale) if ext in EXTENSII_MP4 else None
+    folder = data_din_folder(cale, sursa) if sursa else None
+    # fisierul exista dinaintea perioadei din folder => e data unui backup, nu a pozei
+    if folder and (modificat.date() - folder.date()).days < -1: folder = None
 
     # o zi toleranta: diferente de fus orar (numele unui video e local sau UTC)
     def aceeasi_zi(a, b): return abs((a.date() - b.date()).days) <= 1
+    # folderul da doar inceputul: o luna intreaga sau o vacanta care tine mai mult
+    def in_folder(d): return bool(folder) and -1 <= (d.date() - folder.date()).days <= 32
+
+    for m in (meta, slaba):
+        if m and din_nume and aceeasi_zi(m, din_nume):
+            return (m if e_poza else din_nume), 100, "numele și metadatele coincid"
     if meta and din_nume:
-        if aceeasi_zi(meta, din_nume):
-            return (meta if e_poza else din_nume), 100, "numele și metadatele coincid"
+        diferente = f"{din_nume:%Y-%m-%d} în nume, dar {meta:%Y-%m-%d} în metadate"
+        if in_folder(meta) != in_folder(din_nume):
+            return (meta if in_folder(meta) else din_nume), 70, diferente + " — decide folderul"
         # La video, un re-export rescrie data interna cu una mai noua; la poze,
         # EXIF pastreaza data fotografierii, deci ramane sursa preferata
-        return (meta if e_poza else min(meta, din_nume)), 40, \
-            f"{din_nume:%Y-%m-%d} în nume, dar {meta:%Y-%m-%d} în metadate"
-    if meta: return meta, 80, "din metadate"
-    if din_nume:
-        # data modificarii, nu a crearii: ea se pastreaza la copiere
-        if aceeasi_zi(din_nume, datetime.fromtimestamp(s.st_mtime)):
-            return din_nume, 70, "din nume, confirmată de data fișierului"
-        return din_nume, 60, "doar din nume"
+        return (meta if e_poza else min(meta, din_nume)), 40, diferente
+    if meta:
+        if not folder:      return meta, 80, "din metadate"
+        if in_folder(meta): return meta, 90, "din metadate, confirmată de folder"
+        return meta, 60, f"din metadate, dar folderul indică {folder:%Y-%m}"
+
+    # Milisecundele din nume sunt adesea data salvarii, deci pornesc mai jos
+    d, incredere, sursa_d = din_nume, 60, "din nume"
+    if not d: d, incredere, sursa_d = data_din_milisecunde(nume), 50, "din numărul din nume"
+    if d:
+        if aceeasi_zi(d, modificat): return d, incredere + 10, f"{sursa_d}, confirmată de data fișierului"
+        if in_folder(d):             return d, incredere + 10, f"{sursa_d}, confirmată de folder"
+        if folder: return d, incredere - 5, f"{sursa_d}, dar folderul indică {folder:%Y-%m}"
+        return d, incredere, f"doar {sursa_d}"
+    if slaba and in_folder(slaba):
+        return slaba, 70, "data modificării sau a importului, confirmată de folder"
+    if folder: return folder, 55, "doar din numele folderului"
+    if slaba:  return slaba, 45, "din metadate, dar e data modificării sau a importului"
     return fisier, 20, "doar data fișierului"
 
 def copiaza(sursa, dest):
@@ -594,7 +657,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 rel_dir  = os.path.dirname(os.path.relpath(cale, src))
                 folder_d = os.path.join(baza_dest, rel_dir) if rel_dir else baza_dest
             else:
-                data, incredere, explicatie = obtine_data_creare(cale)
+                data, incredere, explicatie = obtine_data_creare(cale, src)
                 if incredere is not None:
                     incerta = incredere < PRAG_INCREDERE
                     motiv   = f"dată {incredere}% sigură: {explicatie}"
@@ -1039,7 +1102,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row" id="separa-fara-data-row">
         <div>
           <div class="switch-label">Separă fișierele fără dată sigură</div>
-          <div class="switch-sub">pozele și videoclipurile cu data sub 50% sigură (lipsă sau contradictorie în nume și metadate) merg în fara_metadata/</div>
+          <div class="switch-sub">pozele și videoclipurile cu data sub 50% sigură (lipsă, contradictorie sau doar a modificării) merg în fara_metadata/</div>
         </div>
         <label class="switch"><input type="checkbox" id="separa_fara_data"><span class="slider"></span></label>
       </div>

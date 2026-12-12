@@ -22,7 +22,9 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
   dependency. This is where file-moving/copying/dedup/filtering behavior lives.
   `obtine_data_creare` returns `(data, incredere, explicatie)` — `incredere` is
   a 0-100 score for photos (`EXTENSII_EXIF`) and videos (`EXTENSII_VIDEO`), based
-  on whether metadata, file name and file date confirm each other; it is `None`
+  on whether metadata, file name, folder name and file date confirm each other
+  (folder names only confirm or fill in, never override a capture date or a
+  file name; last-modified/import metadata is a weak date); it is `None`
   for other file types, where only the file date exists. `organizeaza` shows the
   score in the report and routes files below `PRAG_INCREDERE` into
   `FOLDER_FARA_METADATA` when `separa_fara_data` is on.
