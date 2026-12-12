@@ -135,6 +135,12 @@ def colecteaza_fisiere(src):
             out.append(os.path.join(r, f))
     return out, inaccesibile
 
+def parseaza_extensii(text):
+    # Accepta si ".tmp", "TMP", "*.tmp" sau "log,tmp" — altfel un filtru scris
+    # "gresit" n-ar potrivi nimic, iar fisierele excluse ar fi totusi atinse.
+    bucati = text.lower().replace(',', ' ').replace(';', ' ').split()
+    return {b.lstrip('*.') or b for b in bucati}
+
 def organizeaza(cfg, progress_cb, stop_event=None):
     src     = cfg["sursa"]
     dest    = cfg["destinatie"]
@@ -142,8 +148,8 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     dry_run = cfg.get("dry_run", False)
     actiune = "Mutat" if metoda == "m" else "Copiat"
 
-    ext_inc = set(cfg.get("ext_include", "").split())
-    ext_exc = set(cfg.get("ext_exclude", "").split())
+    ext_inc = parseaza_extensii(cfg.get("ext_include", ""))
+    ext_exc = parseaza_extensii(cfg.get("ext_exclude", ""))
     sterge_mici    = cfg.get("sterge_mici", False)
     backup_mici    = cfg.get("backup_mici", False)
     limita_kb      = cfg.get("limita_kb", LIMITA_MARIME_KB)
@@ -179,9 +185,11 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         nume      = os.path.basename(cale)
         ext_bruta = os.path.splitext(nume)[1].lower().lstrip('.')
         ext_grup  = ext_bruta or "fara_extensie"
+        eroare_marime = None
         try:    marime_b = os.path.getsize(cale)
-        except Exception: marime_b = 0
-        marime_kb  = marime_b / 1024
+        except Exception as e: marime_b, eroare_marime = 0, str(e)
+        e_link     = os.path.islink(cale)
+        marime_kb = marime_b / 1024
         marime_str = f"{marime_kb:.1f} KB"
         entry = {"fisier": nume, "dest": "", "marime": marime_str, "motiv": "", "status": ""}
         h = None
@@ -196,14 +204,24 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             inregistreaza(entry, "omis-ext", "omis_ext", motiv=f"extensie '{ext_grup}' exclusă")
             continue
 
+        # Un link relativ mutat nu mai duce nicaieri — la mutare ramane pe loc
+        if e_link and metoda == "m":
+            inregistreaza(entry, "omis-link", None, motiv="link simbolic, lăsat pe loc")
+            continue
+        # Marime necunoscuta nu inseamna 0 KB — altfel s-ar sterge ca "fisier mic"
+        if eroare_marime:
+            inregistreaza(entry, "eroare", "erori", motiv=eroare_marime)
+            continue
+
         # 2. Stergere fisiere mici
-        if sterge_mici and marime_kb < limita_kb:
+        if sterge_mici and marime_kb < limita_kb and not e_link:
             if not dry_run:
-                if backup_mici:
-                    bk = os.path.join(src, FOLDER_BACKUP)
-                    os.makedirs(bk, exist_ok=True)
-                    shutil.copy2(cale, rezolva_conflict(os.path.join(bk, nume)))
                 try:
+                    # backup esuat => exceptie => originalul nu se mai sterge
+                    if backup_mici:
+                        bk = os.path.join(src, FOLDER_BACKUP)
+                        os.makedirs(bk, exist_ok=True)
+                        shutil.copy2(cale, rezolva_conflict(os.path.join(bk, nume)))
                     os.remove(cale)
                     status = "backup+sters" if backup_mici else "sters"
                 except Exception as e:
@@ -226,24 +244,24 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             except Exception:
                 h = None
 
-        # 4. Calcul destinatie
-        incerta = False
-        if mod_organizare == "structura":
-            rel_dir  = os.path.dirname(os.path.relpath(cale, src))
-            folder_d = os.path.join(dest, rel_dir) if rel_dir else dest
-        else:
-            data, incerta = obtine_data_creare(cale)
-            if separa_fara_data and incerta:
-                folder_d = os.path.join(dest, FOLDER_FARA_METADATA, ext_grup)
-            else:
-                folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
-        cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
-        ocupate.add(cale_dest)
-        dest_rel   = os.path.relpath(cale_dest, dest)
-        fara_meta  = separa_fara_data and incerta
-
-        # 5. Copiere / Mutare
         try:
+            # 4. Calcul destinatie
+            incerta = False
+            if mod_organizare == "structura":
+                rel_dir  = os.path.dirname(os.path.relpath(cale, src))
+                folder_d = os.path.join(dest, rel_dir) if rel_dir else dest
+            else:
+                data, incerta = obtine_data_creare(cale)
+                if separa_fara_data and incerta:
+                    folder_d = os.path.join(dest, FOLDER_FARA_METADATA, ext_grup)
+                else:
+                    folder_d = os.path.join(dest, ext_grup, str(data.year), data.strftime("%m-%B"))
+            cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
+            ocupate.add(cale_dest)
+            dest_rel   = os.path.relpath(cale_dest, dest)
+            fara_meta  = separa_fara_data and incerta
+
+            # 5. Copiere / Mutare
             if not dry_run:
                 os.makedirs(folder_d, exist_ok=True)
                 if metoda == "m": shutil.move(cale, cale_dest)
@@ -273,14 +291,16 @@ def organizeaza(cfg, progress_cb, stop_event=None):
 
 def valideaza_cfg(cfg):
     """Normalizeaza cfg in-place; intoarce un mesaj de eroare sau None."""
-    sursa = str(cfg.get("sursa", ""))
-    dest  = str(cfg.get("destinatie", ""))
+    sursa = os.path.expanduser(str(cfg.get("sursa", "")))
+    dest  = os.path.expanduser(str(cfg.get("destinatie", "")))
     if not os.path.isdir(sursa):
         return f'Sursa nu exista: {sursa}'
     if not dest:
         return 'Destinatia este obligatorie'
-    abs_sursa, abs_dest = os.path.abspath(sursa), os.path.abspath(dest)
-    if abs_dest == abs_sursa or abs_dest.startswith(abs_sursa + os.sep):
+    # realpath, nu abspath: destinatia poate fi un symlink catre interiorul sursei
+    abs_sursa, abs_dest = os.path.realpath(sursa), os.path.realpath(dest)
+    # join(..., '') adauga separatorul o singura data, corect si pentru sursa "/"
+    if abs_dest == abs_sursa or abs_dest.startswith(os.path.join(abs_sursa, '')):
         return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
     if cfg.get("metoda") not in ("c", "m"):
         return 'Metoda invalida (asteptat "c" sau "m")'
@@ -871,6 +891,7 @@ HTML = r"""<!DOCTYPE html>
       'copiat': ['b-ok','Copiat'], 'mutat': ['b-ok','Mutat'],
       'sters': ['b-st','Șters'], 'backup+sters': ['b-st','Backup+Șters'],
       'duplicat': ['b-dup','Duplicat'], 'omis-ext': ['b-dup','Omis ext.'],
+      'omis-link': ['b-dup','Omis link'],
       'dry-run': ['b-dry','Dry-run'], 'eroare': ['b-err','Eroare'],
     };
     const [cls, lbl] = m[status] || ['b-dup', esc(status)];
@@ -1017,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/scaneaza':
             if not self._token_valid():
                 self._send(403, 'text/plain', b'Token invalid'); return
-            sursa = parse_qs(urlparse(self.path).query).get('sursa', [''])[0]
+            sursa = os.path.expanduser(parse_qs(urlparse(self.path).query).get('sursa', [''])[0])
             if not os.path.isdir(sursa):
                 self._send(400, 'text/plain', f'Sursa nu exista: {sursa}'.encode()); return
             fisiere, dir_inaccesibile = colecteaza_fisiere(sursa)
