@@ -52,7 +52,7 @@ Source/                  Destination/
 
 - **Modern web UI** — opens automatically in your browser, no installation needed
 - **Copy or move** — choose what happens to the originals
-- **Two organizing modes** — sort by extension/year/month, or mirror the source folder structure exactly, with no reorganizing
+- **Two organizing modes** — sort by extension/year/month, or mirror the source folder structure exactly (empty folders included, optionally with the source folder itself), with no reorganizing
 - **Scan & pick extensions** — click "Scanează sursa" to list every extension actually found in the source (with a file count for each) as clickable chips, instead of typing extensions by hand and risking a typo
 - **Filter by extension** — include only specific extensions or exclude others (e.g. `tmp log`); the chips above fill this in for you, but it stays editable as plain text too
 - **Delete small files** — configurable size threshold (e.g. under 50 KB), with optional backup
@@ -62,6 +62,7 @@ Source/                  Destination/
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
 - **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
 - **Separate untrustworthy dates** — photos with no EXIF or XMP date go into `fara_metadata/<ext>` instead of being silently sorted by file modification time, which often reflects a copy/download date rather than the actual photo date
+- **Undo** — every move or delete is journaled to `~/.fileflow/jurnale/` before it happens, so a run can be reverted from the UI, even after a restart or crash. Undo never overwrites existing files and can be resumed. Copies are not journaled (the originals are untouched), and small files deleted without backup cannot be recovered
 - **Interactive report** — filterable and sortable table of all operations performed
 - **Zero dependencies** — uses only the Python standard library
 
@@ -102,7 +103,7 @@ Press `Ctrl+C` in the terminal.
 
 ## How it works
 
-FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes five endpoints:
+FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes seven endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -111,8 +112,10 @@ FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, s
 | `/start` | POST | Receives config and starts organizing in a background thread (requires token) |
 | `/stop` | POST | Requests cancellation of the running job (requires token) |
 | `/progress` | GET | Returns current state (progress + result) |
+| `/jurnale` | GET | Lists the 10 most recent runs that can still be undone (requires token) |
+| `/undo` | POST | Receives a run id from `/jurnale` and moves its files back in a background thread (requires token) |
 
-The UI polls `/progress` every 400ms until the job is complete. State-changing requests (`/start`, `/stop`, `/scaneaza`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
+The UI polls `/progress` every 400ms until the job is complete. State-changing or path-disclosing requests (`/start`, `/stop`, `/undo`, `/scaneaza`, `/jurnale`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
 
 If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the EXIF `DateTimeOriginal` tag for more accurate photo dates, falling back to an embedded XMP date (e.g. `MicrosoftPhoto:DateAcquired`, written by tools like Windows Photo Gallery) when EXIF has none; otherwise it falls back to file timestamps. This is an optional enhancement — the core tool still has zero required dependencies.
 

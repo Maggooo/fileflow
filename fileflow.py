@@ -20,6 +20,8 @@ except ImportError:
 LIMITA_MARIME_KB     = 50
 FOLDER_BACKUP        = "_backup_sters"
 FOLDER_FARA_METADATA = "fara_metadata"
+FOLDER_STARE         = ".fileflow"
+FOLDER_JURNALE       = os.path.join(os.path.expanduser("~"), FOLDER_STARE, "jurnale")
 PORT                 = 7491
 TOKEN                = secrets.token_hex(16)
 
@@ -130,16 +132,164 @@ def colecteaza_fisiere(src):
         nonlocal inaccesibile
         inaccesibile += 1
     for r, dirs, fs in os.walk(src, onerror=_eroare_acces):
-        dirs[:] = [d for d in dirs if d != FOLDER_BACKUP]
+        # FOLDER_STARE: cu sursa = home, jurnalul activ s-ar muta pe sine
+        dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
         for f in fs:
             out.append(os.path.join(r, f))
     return out, inaccesibile
+
+def foldere_goale(src):
+    out = []
+    for r, dirs, fs in os.walk(src):
+        if not dirs and not fs and r != src:
+            out.append(r)
+        dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
+    return out
+
+def baza_structura(sursa, dest, include_sursa):
+    # Radacina sub care modul "structura" reproduce arborele sursei
+    return os.path.join(dest, os.path.basename(os.path.abspath(sursa))) if include_sursa else dest
 
 def parseaza_extensii(text):
     # Accepta si ".tmp", "TMP", "*.tmp" sau "log,tmp" — altfel un filtru scris
     # "gresit" n-ar potrivi nimic, iar fisierele excluse ar fi totusi atinse.
     bucati = text.lower().replace(',', ' ').replace(';', ' ').split()
     return {b.lstrip('*.') or b for b in bucati}
+
+class Jurnal:
+    """Un fisier JSONL per rulare, cu tot ce dispare din sursa (copierile nu apar).
+
+    Randul se scrie INAINTE de operatie: daca programul moare la mijloc, urma
+    exista deja; daca jurnalul nu se poate scrie, exceptia opreste operatia.
+    """
+    def __init__(self, sursa, destinatie):
+        self.antet = {"sursa": os.path.abspath(sursa), "destinatie": os.path.abspath(destinatie),
+                      "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        self.f  = None  # creat abia la prima operatie, ca sa nu ramana jurnale goale
+        self.nr = 0
+
+    def adauga(self, op, de, la=None, creat=None):
+        if self.f is None:
+            os.makedirs(FOLDER_JURNALE, mode=0o700, exist_ok=True)
+            nume = datetime.now().strftime("%Y%m%d-%H%M%S") + ".jsonl"
+            f = open(rezolva_conflict(os.path.join(FOLDER_JURNALE, nume)), "x", encoding="utf-8")
+            scrie_rand(f, self.antet)
+            self.f = f
+        self.nr += 1
+        rand = {"id": self.nr, "op": op, "de": os.path.abspath(de)}
+        if la is not None: rand["la"] = os.path.abspath(la)
+        if creat is not None: rand["creat"] = os.path.abspath(creat)  # folder gol facut in destinatie
+        scrie_rand(self.f, rand)
+        return self.nr
+
+    def termina(self):
+        if self.f is not None: self.f.close()
+
+def scrie_rand(f, rand):
+    f.write(json.dumps(rand) + "\n")
+    f.flush()
+
+def inchide_op(f, id_op):
+    # Operatia a esuat sau a fost deja anulata — nu mai e nimic de refacut.
+    # O eroare aici nu strica nimic: anularea verifica oricum ce e pe disc.
+    try: scrie_rand(f, {"id": id_op, "op": "inchis"})
+    except OSError: pass
+
+def citeste_jurnal(nume):
+    """Intoarce (antet, {id: operatie}) doar cu operatiile inca neanulate."""
+    antet, operatii = None, {}
+    with open(os.path.join(FOLDER_JURNALE, nume), encoding="utf-8") as f:
+        for linie in f:
+            try: rand = json.loads(linie)
+            except ValueError: continue  # rand gol sau trunchiat de o intrerupere
+            if "sursa" in rand:          antet = rand
+            elif rand["op"] == "inchis": operatii.pop(rand["id"], None)
+            else:                        operatii[rand["id"]] = rand
+    return antet, operatii
+
+def lista_jurnale(limita=10):
+    """Cele mai noi rulari care mai au fisiere sau foldere goale de adus inapoi."""
+    out = []
+    try: nume_jurnale = sorted(os.listdir(FOLDER_JURNALE), reverse=True)
+    except OSError: return out
+    for nume in nume_jurnale:
+        if not nume.endswith(".jsonl"): continue
+        try: antet, operatii = citeste_jurnal(nume)
+        except OSError: continue
+        nr = sum("la" in o for o in operatii.values())
+        nr_foldere = sum("creat" in o for o in operatii.values())
+        if antet and (nr or nr_foldere):
+            out.append({"id": nume, "nr": nr, "nr_foldere": nr_foldere, **antet})
+            if len(out) == limita: break
+    return out
+
+def sterge_goale_in_sus(folder, baza):
+    # Sterge folderul si parintii lui cat timp sunt goi, fara baza insasi
+    while folder.startswith(os.path.join(baza, '')) and folder != baza:
+        try: os.rmdir(folder)
+        except OSError: break
+        folder = os.path.dirname(folder)
+
+def anuleaza(nume_jurnal, progress_cb, stop_event=None):
+    """Aduce inapoi fisierele unei rulari. Nu suprascrie nimic si se poate relua."""
+    antet, operatii = citeste_jurnal(nume_jurnal)
+    if not os.path.isdir(antet["sursa"]):
+        # Poate fi doar un disc nemontat — nu recream tacut sursa in alt loc
+        raise ValueError(f'Folderul sursă nu există (disc nemontat sau șters?): {antet["sursa"]}')
+    log   = []
+    oprit = False
+    stats = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0,
+             "fara_metadata": 0}
+
+    with open(os.path.join(FOLDER_JURNALE, nume_jurnal), "a", encoding="utf-8") as f:
+        f.write("\n")  # desparte de un eventual ultim rand trunchiat
+        for idx, o in enumerate(reversed(list(operatii.values()))):
+            if stop_event is not None and stop_event.is_set():
+                oprit = True
+                break
+            de, la = o["de"], o.get("la")
+            nume   = os.path.basename(de)
+            progress_cb(idx + 1, len(operatii), nume)
+            if o["op"] == "folder":
+                entry = {"fisier": nume + "/", "dest": de, "marime": "", "motiv": "folder gol",
+                         "status": "refacut"}
+                try:
+                    os.makedirs(de, exist_ok=True)
+                    if "creat" in o: sterge_goale_in_sus(o["creat"], antet["destinatie"])
+                    inchide_op(f, o["id"])
+                except OSError as e:
+                    entry.update(status="eroare", motiv=str(e))
+                    stats["erori"] += 1
+                if "creat" in o or entry["status"] == "eroare": log.append(entry)
+                continue
+            entry = {"fisier": nume, "dest": de, "marime": "", "motiv": "", "status": "refacut"}
+            log.append(entry)
+            if la is None:
+                entry.update(status="sters", motiv="șters fără backup — nu se poate recupera")
+                stats["sters"] += 1
+                continue
+            try:
+                if os.path.lexists(de):
+                    if os.path.lexists(la):
+                        raise FileExistsError("există deja un fișier la locul inițial")
+                    entry["motiv"] = "era deja la locul inițial"
+                elif not os.path.lexists(la):
+                    raise FileNotFoundError(f"nu mai există: {la}")
+                else:
+                    entry["marime"] = f"{os.path.getsize(la) / 1024:.1f} KB"
+                    os.makedirs(os.path.dirname(de), exist_ok=True)
+                    shutil.move(la, de)
+                    # scoate folderele ramase goale in urma, fara baza insasi
+                    baza = antet["destinatie"] if o["op"] == "mutat" else antet["sursa"]
+                    sterge_goale_in_sus(os.path.dirname(la), baza)
+                inchide_op(f, o["id"])
+                stats["procesat"] += 1
+            except Exception as e:
+                entry.update(status="eroare", motiv=str(e))
+                stats["erori"] += 1
+
+    return {"log": log, "stats": stats, "actiune": "Refăcut", "dry_run": False,
+            "oprit": oprit, "dir_inaccesibile": 0}
 
 def organizeaza(cfg, progress_cb, stop_event=None):
     src     = cfg["sursa"]
@@ -156,12 +306,16 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     omit_dup       = cfg.get("omit_duplicate", False)
     mod_organizare = cfg.get("mod_organizare", "ext")
     separa_fara_data = cfg.get("separa_fara_data", False)
+    baza_dest      = baza_structura(src, dest, cfg.get("include_sursa", False))
 
     fisiere, dir_inaccesibile = colecteaza_fisiere(src)
+    # inainte de mutare, ca dry-run-ul sa vada exact aceleasi foldere
+    goale = foldere_goale(src) if mod_organizare == "structura" else []
     total   = len(fisiere)
     log     = []
     hashuri = {}
     ocupate = set()
+    jurnal  = Jurnal(src, dest)
     oprit   = False
     stats   = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0,
                "fara_metadata": 0}
@@ -193,6 +347,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         marime_str = f"{marime_kb:.1f} KB"
         entry = {"fisier": nume, "dest": "", "marime": marime_str, "motiv": "", "status": ""}
         h = None
+        id_op = None  # operatia din jurnal, de inchis daca esueaza
 
         progress_cb(idx + 1, total, nume)
 
@@ -221,10 +376,15 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                     if backup_mici:
                         bk = os.path.join(src, FOLDER_BACKUP)
                         os.makedirs(bk, exist_ok=True)
-                        shutil.copy2(cale, rezolva_conflict(os.path.join(bk, nume)))
+                        cale_bk = rezolva_conflict(os.path.join(bk, nume))
+                        id_op   = jurnal.adauga("backup+sters", cale, cale_bk)
+                        shutil.copy2(cale, cale_bk)
+                    else:
+                        id_op = jurnal.adauga("sters", cale)
                     os.remove(cale)
                     status = "backup+sters" if backup_mici else "sters"
                 except Exception as e:
+                    if id_op: inchide_op(jurnal.f, id_op)
                     inregistreaza(entry, "eroare", "erori", motiv=str(e))
                     continue
             else:
@@ -249,7 +409,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             incerta = False
             if mod_organizare == "structura":
                 rel_dir  = os.path.dirname(os.path.relpath(cale, src))
-                folder_d = os.path.join(dest, rel_dir) if rel_dir else dest
+                folder_d = os.path.join(baza_dest, rel_dir) if rel_dir else baza_dest
             else:
                 data, incerta = obtine_data_creare(cale)
                 if separa_fara_data and incerta:
@@ -264,8 +424,11 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             # 5. Copiere / Mutare
             if not dry_run:
                 os.makedirs(folder_d, exist_ok=True)
-                if metoda == "m": shutil.move(cale, cale_dest)
-                else:             shutil.copy2(cale, cale_dest)
+                if metoda == "m":
+                    id_op = jurnal.adauga("mutat", cale, cale_dest)
+                    shutil.move(cale, cale_dest)
+                else:
+                    shutil.copy2(cale, cale_dest)
                 if omit_dup and h is not None: hashuri[h] = cale_dest
             status = "dry-run" if dry_run else actiune.lower()
             motiv  = "fără dată EXIF/XMP" if fara_meta else ""
@@ -277,14 +440,38 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             # fisierele identice care urmeaza
             if omit_dup and h is not None and hashuri.get(h) == cale:
                 del hashuri[h]
+            if id_op: inchide_op(jurnal.f, id_op)
+            inregistreaza(entry, "eroare", "erori", motiv=str(e))
+
+    # Folderele goale fac parte din structura — le reproducem in destinatie
+    nereproduse = set()
+    for r in ([] if oprit else goale):
+        folder_d = os.path.join(baza_dest, os.path.relpath(r, src))
+        if os.path.isdir(folder_d): continue
+        entry = {"fisier": os.path.basename(r) + "/", "dest": os.path.relpath(folder_d, dest),
+                 "marime": "", "motiv": "folder gol", "status": ""}
+        id_op = None
+        try:
+            if os.path.lexists(folder_d):
+                raise FileExistsError("există deja un fișier cu numele folderului")
+            if not dry_run:
+                if metoda == "m": id_op = jurnal.adauga("folder", r, creat=folder_d)
+                os.makedirs(folder_d)
+            inregistreaza(entry, "dry-run" if dry_run else "folder", None)
+        except OSError as e:
+            if id_op: inchide_op(jurnal.f, id_op)
+            nereproduse.add(r)
             inregistreaza(entry, "eroare", "erori", motiv=str(e))
 
     # Curatare directoare goale (nu si dupa oprire manuala)
     if metoda == "m" and not dry_run and not oprit:
         for r, _, _ in os.walk(src, topdown=False):
-            if r == src: continue
-            try: os.rmdir(r)
+            if r == src or r in nereproduse: continue
+            try:
+                os.rmdir(r)
+                jurnal.adauga("folder", r)
             except OSError: pass
+    jurnal.termina()
 
     return {"log": log, "stats": stats, "actiune": actiune, "dry_run": dry_run,
             "oprit": oprit, "dir_inaccesibile": dir_inaccesibile}
@@ -298,7 +485,10 @@ def valideaza_cfg(cfg):
     if not dest:
         return 'Destinatia este obligatorie'
     # realpath, nu abspath: destinatia poate fi un symlink catre interiorul sursei
-    abs_sursa, abs_dest = os.path.realpath(sursa), os.path.realpath(dest)
+    # si destinatia FINALA: /a/Poze pus in /a cu folderul sursa inclus ajunge tot in /a/Poze
+    include_sursa = bool(cfg.get("include_sursa")) and cfg.get("mod_organizare") == "structura"
+    abs_sursa = os.path.realpath(sursa)
+    abs_dest  = os.path.realpath(baza_structura(sursa, dest, include_sursa))
     # join(..., '') adauga separatorul o singura data, corect si pentru sursa "/"
     if abs_dest == abs_sursa or abs_dest.startswith(os.path.join(abs_sursa, '')):
         return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
@@ -313,7 +503,8 @@ def valideaza_cfg(cfg):
     cfg["sursa"], cfg["destinatie"] = sursa, dest
     cfg["ext_include"] = str(cfg.get("ext_include", ""))
     cfg["ext_exclude"] = str(cfg.get("ext_exclude", ""))
-    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate", "separa_fara_data"):
+    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate", "separa_fara_data",
+              "include_sursa"):
         cfg[k] = bool(cfg.get(k, False))
     return None
 
@@ -616,6 +807,13 @@ HTML = r"""<!DOCTYPE html>
           <button class="toggle-btn" data-val="structura" onclick="setModOrganizare(this)">Păstrează structura foldere</button>
         </div>
       </div>
+      <div class="switch-row" id="include-sursa-row" style="opacity:.3;pointer-events:none">
+        <div>
+          <div class="switch-label">Include și folderul sursă</div>
+          <div class="switch-sub">Poze/ ajunge ca destinație/Poze/..., nu doar conținutul lui</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="include_sursa"><span class="slider"></span></label>
+      </div>
     </div>
 
     <div class="card">
@@ -669,6 +867,11 @@ HTML = r"""<!DOCTYPE html>
       <span class="shimmer"></span>
       Pornește organizarea
     </button>
+
+    <div class="card" id="jurnale-card" style="display:none;margin-top:20px">
+      <div class="card-title">Anulează o rulare</div>
+      <div id="jurnale-lista"></div>
+    </div>
 
   </div>
 
@@ -756,6 +959,10 @@ HTML = r"""<!DOCTYPE html>
     const row = document.getElementById('separa-fara-data-row');
     row.style.opacity = modOrganizare === 'ext' ? '1' : '.3';
     row.style.pointerEvents = modOrganizare === 'ext' ? 'auto' : 'none';
+    // folderul sursa se poate pastra doar cand se pastreaza structura
+    const rowSursa = document.getElementById('include-sursa-row');
+    rowSursa.style.opacity = modOrganizare === 'structura' ? '1' : '.3';
+    rowSursa.style.pointerEvents = modOrganizare === 'structura' ? 'auto' : 'none';
   }
 
   async function scaneazaExtensii() {
@@ -821,15 +1028,45 @@ HTML = r"""<!DOCTYPE html>
       backup_mici:    document.getElementById('backup_mici').checked,
       omit_duplicate: document.getElementById('omit_duplicate').checked,
       separa_fara_data: document.getElementById('separa_fara_data').checked,
+      include_sursa:  document.getElementById('include_sursa').checked,
       dry_run:        document.getElementById('dry_run').checked,
     };
+    await pornesteJob('/start', cfg);
+  }
 
+  async function incarcaJurnale() {
+    try {
+      const r = await fetch('/jurnale', {headers: {'X-FileFlow-Token': TOKEN}});
+      if (!r.ok) throw new Error(await r.text());
+      const jurnale = await r.json();
+      const descriere = j => `${j.nr} fișiere` + (j.nr_foldere ? `, ${j.nr_foldere} foldere goale` : '');
+      document.getElementById('jurnale-card').style.display = jurnale.length ? 'block' : 'none';
+      document.getElementById('jurnale-lista').innerHTML = jurnale.map(j => `
+        <div class="switch-row">
+          <div style="min-width:0;overflow-wrap:anywhere">
+            <div class="switch-label">${esc(j.data)} — ${esc(descriere(j))}</div>
+            <div class="switch-sub">${esc(j.sursa)} → ${esc(j.destinatie)}</div>
+          </div>
+          <button type="button" class="btn-back" style="margin:0 0 0 14px;flex-shrink:0"
+            data-id="${esc(j.id)}" data-descriere="${esc(descriere(j))}" onclick="anuleazaRulare(this)">Anulează</button>
+        </div>`).join('');
+    } catch(e) {
+      toast('Eroare la citirea jurnalelor: ' + e.message, 'err');
+    }
+  }
+
+  async function anuleazaRulare(btn) {
+    if (!confirm(`Aduci înapoi la locul inițial ${btn.dataset.descriere}?`)) return;
+    await pornesteJob('/undo', {id: btn.dataset.id});
+  }
+
+  async function pornesteJob(ruta, cfg) {
     document.getElementById('btn-start').disabled = true;
     document.getElementById('config-section').style.display = 'none';
     document.getElementById('progress-section').style.display = 'block';
 
     try {
-      const r = await fetch('/start', {
+      const r = await fetch(ruta, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'X-FileFlow-Token': TOKEN},
         body: JSON.stringify(cfg)
@@ -889,6 +1126,7 @@ HTML = r"""<!DOCTYPE html>
   function badge(status) {
     const m = {
       'copiat': ['b-ok','Copiat'], 'mutat': ['b-ok','Mutat'],
+      'refacut': ['b-ok','Refăcut'], 'folder': ['b-ok','Folder'],
       'sters': ['b-st','Șters'], 'backup+sters': ['b-st','Backup+Șters'],
       'duplicat': ['b-dup','Duplicat'], 'omis-ext': ['b-dup','Omis ext.'],
       'omis-link': ['b-dup','Omis link'],
@@ -902,7 +1140,7 @@ HTML = r"""<!DOCTYPE html>
     let data = [...allData];
     if (activeFilter !== 'toate') {
       const m = {
-        'ok':     s => s==='copiat'||s==='mutat'||s==='dry-run',
+        'ok':     s => s==='copiat'||s==='mutat'||s==='refacut'||s==='folder'||s==='dry-run',
         'sters':  s => s==='sters'||s==='backup+sters',
         'dup':    s => s==='duplicat'||s==='omis-ext',
         'eroare': s => s==='eroare',
@@ -989,7 +1227,10 @@ HTML = r"""<!DOCTYPE html>
     document.getElementById('warn-banner').style.display = 'none';
     document.getElementById('prog-bar').style.width = '0%';
     allData = []; filteredData = [];
+    incarcaJurnale();
   }
+
+  incarcaJurnale();
 </script>
 </body>
 </html>
@@ -1054,13 +1295,17 @@ class Handler(BaseHTTPRequestHandler):
                 "dir_inaccesibile": dir_inaccesibile,
             }
             self._send(200, 'application/json', json.dumps(rezultat).encode())
+        elif path == '/jurnale':
+            if not self._token_valid():
+                self._send(403, 'text/plain', b'Token invalid'); return
+            self._send(200, 'application/json', json.dumps(lista_jurnale()).encode())
         else:
             self._send(404, 'text/plain', b'Not found')
 
     def do_POST(self):
         if not self._host_valid():
             self._send(403, 'text/plain', b'Host invalid'); return
-        if self.path == '/start':
+        if self.path in ('/start', '/undo'):
             if not self._token_valid():
                 self._send(403, 'text/plain', b'Token invalid'); return
 
@@ -1076,7 +1321,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(400, 'text/plain', b'Bad JSON'); return
 
-            eroare = valideaza_cfg(cfg)
+            if self.path == '/undo':
+                # doar un id din lista — nu o cale arbitrara venita din cerere
+                eroare = None if cfg.get("id") in [j["id"] for j in lista_jurnale()] \
+                    else 'Rularea nu mai poate fi anulata'
+                functie, argument = anuleaza, cfg.get("id")
+            else:
+                eroare = valideaza_cfg(cfg)
+                functie, argument = organizeaza, cfg
             if eroare:
                 self._send(400, 'text/plain', eroare.encode()); return
 
@@ -1094,7 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
                 def cb(cur, tot, f):
                     state["progress"] = {"current": cur, "total": tot, "fisier": f}
                 try:
-                    state["result"] = organizeaza(cfg, cb, stop_event)
+                    state["result"] = functie(argument, cb, stop_event)
                 except Exception as e:
                     state["result"] = {
                         "log": [], "actiune": "", "dry_run": False,
