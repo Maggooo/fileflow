@@ -7,7 +7,7 @@ Fiecare test lucreaza intr-un folder temporar propriu, cu HOME si jurnalele
 redirectionate acolo: nu ating niciodata fisierele sau jurnalele reale.
 """
 
-import json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import json, os, shutil, struct, subprocess, sys, tempfile, threading, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from unittest import mock
 
@@ -139,6 +139,45 @@ class TestRobustete(Baza):
         self.assertEqual([e["dest"] for e in dry["log"]], [e["dest"] for e in real["log"]])
         self.assertEqual(len(self.fisiere(self.d)), 2)
 
+    def test_copie_intrerupta_nu_lasa_fisier_trunchiat(self):
+        def intrerupta(sursa, dest, **kw):
+            with open(dest, "wb") as f: f.write(b"juma")
+            raise OSError("disc plin")
+        # rename esuat = mutare intre discuri diferite
+        for metoda, kw in (("c", {}), ("m", {}), ("c", dict(sterge_mici=True, backup_mici=True))):
+            with self.subTest(metoda=metoda, **kw):
+                self.scrie("a.txt")
+                with mock.patch("shutil.copy2", intrerupta), \
+                        mock.patch("os.rename", side_effect=OSError("alt disc")):
+                    r = self.ruleaza(metoda=metoda, **kw)
+                self.assertEqual(r["stats"]["erori"], 1)
+                self.assertEqual(self.fisiere(self.d), [])
+                self.assertEqual(self.fisiere(self.s), ["a.txt"])
+
+    def test_undo_intrerupt_se_poate_relua(self):
+        self.scrie("a.txt", b"tot")
+        self.ruleaza(metoda="m")
+        def intrerupta(sursa, dest, **kw):
+            with open(dest, "wb") as f: f.write(b"t")
+            raise OSError("disc plin")
+        with mock.patch("shutil.copy2", intrerupta), \
+                mock.patch("os.rename", side_effect=OSError("alt disc")):
+            self.assertEqual(self.anuleaza()["stats"]["erori"], 1)
+        self.assertEqual(self.anuleaza()["stats"]["erori"], 0)
+        self.assertEqual(self.citeste("a.txt"), b"tot")
+
+    def test_spatiu_insuficient(self):
+        self.scrie("a.txt", MARE); self.scrie("b.log", MARE)
+        def liber(n): return mock.patch("shutil.disk_usage", return_value=mock.Mock(free=n))
+        with liber(len(MARE)):
+            for dry in (True, False):
+                with self.assertRaisesRegex(OSError, "Spațiu insuficient"): self.ruleaza(dry_run=dry)
+            self.assertFalse(os.path.exists(self.d))
+            # doar ce trece de filtru conteaza
+            self.assertEqual(self.ruleaza(ext_exclude="log")["stats"]["procesat"], 1)
+        with liber(0):  # pe acelasi disc, mutarea nu cere spatiu
+            self.assertEqual(self.ruleaza(metoda="m")["stats"]["procesat"], 2)
+
 
 class TestStructura(Baza):
     def date(self):
@@ -190,6 +229,53 @@ class TestDataDinNume(Baza):
         self.assertFalse(dest["f_20200315.pdf"].startswith("pdf/2020"))
 
 
+class TestDataVideo(Baza):
+    def video(self, nume, data=None, versiune=0, modificat=None):
+        """MP4 minim, cu moov dupa mdat (ca la telefoane)."""
+        def atom(tip, continut): return struct.pack(">I4s", 8 + len(continut), tip) + continut
+        secunde = int(F.datetime(*data, 12).timestamp()) + F.EPOCA_MP4 if data else 0
+        mvhd = bytes([versiune, 0, 0, 0]) + struct.pack(">Q" if versiune else ">I", secunde)
+        cale = self.scrie(nume, atom(b"ftyp", b"isom") + atom(b"mdat", b"x" * 99)
+                          + atom(b"moov", atom(b"mvhd", mvhd + bytes(20))))
+        if modificat:
+            t = F.datetime(*modificat, 12).timestamp()
+            os.utime(cale, (t, t))
+        return cale
+
+    def verifica(self, cale, asteptat, incredere):
+        data, gasit, _ = F.obtine_data_creare(cale)
+        self.assertEqual(((data.year, data.month, data.day), gasit), (asteptat, incredere), cale)
+
+    def test_incredere_dupa_surse(self):
+        martie, iunie = (2020, 3, 15), (2021, 6, 1)
+        self.verifica(self.video("VID_20200315_1.mp4", martie), martie, 100)
+        self.verifica(self.video("VID_20200315_2.mov", (2020, 3, 16)), martie, 100)  # fus orar
+        self.verifica(self.video("a.mp4", martie, versiune=1), martie, 80)
+        self.verifica(self.video("VID_20200315_3.mp4", modificat=martie), martie, 70)
+        self.verifica(self.video("VID_20200315_4.mkv"), martie, 60)
+        # se contrazic: cea mai veche, indiferent din ce sursa vine
+        self.verifica(self.video("VID_20200315_5.mp4", iunie), martie, 40)
+        self.verifica(self.video("VID_20210601_6.mp4", martie), martie, 40)
+        if not hasattr(os.stat(self.s), "st_birthtime"):
+            self.verifica(self.video("b.mp4", modificat=martie), martie, 20)
+
+    def test_fisiere_corupte(self):
+        for i, c in enumerate((b"", b"abc", b"\0\0\0\0moov", b"\0\0\0\x02junk" * 9,
+                               b"\0\0\0\x01mdat", b"\0\0\0\x10moov\0\0\0\x08mvhd")):
+            self.assertIsNone(F.data_mp4(self.scrie(f"{i}.mp4", c)), c)
+
+    def test_increderea_alege_folderul(self):
+        self.video("VID_20200315_1.mp4", (2020, 3, 15))
+        self.video("VID_20200315_2.mp4", (2021, 6, 1))
+        self.video("fara.mp4")
+        for separa, nesigure in ((True, 2), (False, 0)):
+            r = self.ruleaza(separa_fara_data=separa, dry_run=True)
+            dest = [e["dest"] for e in r["log"]]
+            self.assertEqual(sum(d.startswith(F.FOLDER_FARA_METADATA) for d in dest), nesigure)
+            self.assertEqual(r["stats"]["fara_metadata"], nesigure)
+            self.assertTrue(all("% sigură" in e["motiv"] for e in r["log"]))
+
+
 @unittest.skipUnless(F.PIL_DISPONIBIL, "Pillow neinstalat")
 class TestMetadatePoze(Baza):
     ELEMENT = '<rdf:Description xmlns:x1="u"><x1:CreateDate>{}</x1:CreateDate></rdf:Description>'
@@ -216,8 +302,9 @@ class TestMetadatePoze(Baza):
         return cale
 
     def verifica(self, cale, *asteptat):
-        data, incerta = F.obtine_data_creare(cale)
-        self.assertEqual(((data.year, data.month, data.day), incerta), (asteptat, False), cale)
+        data, incredere, _ = F.obtine_data_creare(cale)
+        self.assertEqual((data.year, data.month, data.day), asteptat, cale)
+        self.assertGreaterEqual(incredere, F.PRAG_INCREDERE, cale)
 
     def test_xmp_in_toate_formatele(self):
         for ext in self.FORMATE:
@@ -229,8 +316,12 @@ class TestMetadatePoze(Baza):
         for ext in self.FORMATE:
             if ext == "tiff": continue  # Pillow nu scrie sub-IFD-ul Exif asa la TIFF
             with self.subTest(ext=ext):
-                self.verifica(self.poza("IMG_20200101." + ext, original="2014:02:03 10:00:00",
-                                        modificat="2022:01:01 00:00:00"), 2014, 2, 3)
+                for nume, asteptat in (("IMG_20140203.", 100), ("a.", 80), ("IMG_20200101.", 40)):
+                    cale = self.poza(nume + ext, original="2014:02:03 10:00:00",
+                                     modificat="2022:01:01 00:00:00")
+                    # la poze, EXIF castiga si cand numele il contrazice
+                    data, incredere, _ = F.obtine_data_creare(cale)
+                    self.assertEqual((data, incredere), (F.datetime(2014, 2, 3), asteptat))
 
     def test_data_invalida_trece_la_sursa_urmatoare(self):
         zero = "0000:00:00 00:00:00"
@@ -239,7 +330,7 @@ class TestMetadatePoze(Baza):
         self.verifica(self.poza("IMG_20200304.jpg", self.ATRIBUT.format("aiurea"), zero), 2020, 3, 4)
 
     def test_fara_nicio_data_e_incerta(self):
-        self.assertTrue(F.obtine_data_creare(self.poza("a.jpg"))[1])
+        self.assertLess(F.obtine_data_creare(self.poza("a.jpg"))[1], F.PRAG_INCREDERE)
 
 
 class TestGit(Baza):

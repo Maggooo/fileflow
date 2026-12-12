@@ -20,12 +20,14 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
 - **Organizing logic** (`organizeaza`, `obtine_data_creare`, `hash_fisier`,
   `rezolva_conflict`, `colecteaza_fisiere`) — pure functions, no server
   dependency. This is where file-moving/copying/dedup/filtering behavior lives.
-  `obtine_data_creare` returns `(data, incerta)` — `incerta=True` only when the
-  file is an image type (`EXTENSII_EXIF`) with no date in EXIF, XMP or its
-  file name (tried in that order), so the caller fell back to file mtime. Other file types never set
-  `incerta` since no metadata was ever attempted for them. `organizeaza` uses
-  this to route uncertain-date photos into `FOLDER_FARA_METADATA` when
-  `separa_fara_data` is on, instead of silently trusting a possibly-wrong mtime.
+  `obtine_data_creare` returns `(data, incredere, explicatie)` — `incredere` is
+  a 0-100 score for photos (`EXTENSII_EXIF`) and videos (`EXTENSII_VIDEO`), based
+  on whether metadata, file name and file date confirm each other; it is `None`
+  for other file types, where only the file date exists. `organizeaza` shows the
+  score in the report and routes files below `PRAG_INCREDERE` into
+  `FOLDER_FARA_METADATA` when `separa_fara_data` is on.
+  Copy and move files only through `copiaza`/`muta`, never `shutil` directly:
+  they remove the truncated file left behind by an interrupted copy.
 - **Undo journal** (`Jurnal`, `citeste_jurnal`, `lista_jurnale`, `anuleaza`) —
   one JSONL file per run in `~/.fileflow/jurnale/`. Anything that removes a file
   from the source must call `jurnal.adauga(...)` *before* touching the disk, and

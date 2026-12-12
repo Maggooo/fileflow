@@ -4,7 +4,7 @@ Organizator de Fisiere — interfata web moderna, zero dependinte externe.
 Ruleaza: python3 fileflow.py
 """
 
-import os, re, shutil, hashlib, json, threading, webbrowser, secrets
+import os, re, shutil, hashlib, json, threading, webbrowser, secrets, struct
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from collections import Counter
@@ -139,22 +139,96 @@ def data_din_nume(nume):
             return data
     return None
 
+EXTENSII_MP4   = {"mp4", "mov", "m4v", "3gp"}  # data inregistrarii e in atomul moov/mvhd
+EXTENSII_VIDEO = EXTENSII_MP4 | {"mkv", "avi", "webm", "mts", "m2ts", "wmv", "mpg", "mpeg"}
+EPOCA_MP4      = 2082844800  # secunde intre 1904-01-01 (epoca MP4) si 1970-01-01
+
+def cauta_atom(f, tip, sfarsit):
+    """Lasa f la continutul primului atom `tip`; intoarce unde se termina (None = lipsa)."""
+    while f.tell() + 8 <= sfarsit:
+        start = f.tell()
+        marime, gasit = struct.unpack(">I4s", f.read(8))
+        if marime == 1:   marime = struct.unpack(">Q", f.read(8))[0]
+        elif marime == 0: marime = sfarsit - start  # pana la capat
+        if start + marime < f.tell(): return None  # atom corupt
+        if gasit == tip: return min(start + marime, sfarsit)
+        f.seek(start + marime)
+    return None
+
+def data_mp4(cale):
+    try:
+        with open(cale, "rb") as f:
+            sfarsit = cauta_atom(f, b"moov", os.path.getsize(cale))
+            if sfarsit is None or cauta_atom(f, b"mvhd", sfarsit) is None: return None
+            versiune = f.read(4)[0]
+            secunde  = struct.unpack(">Q", f.read(8))[0] if versiune == 1 \
+                else struct.unpack(">I", f.read(4))[0]
+        data = datetime.fromtimestamp(secunde - EPOCA_MP4)  # UTC -> ora locala
+    except (OSError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+    # 0 (1904) si 1970 inseamna "nesetat"
+    return data if data.year >= 1990 and data <= datetime.now() else None
+
+PRAG_INCREDERE = 50  # sub atat, data e "nesigura"
+
 def obtine_data_creare(cale):
-    # Intoarce (data, incerta). incerta=True doar cand extensia e un tip de
-    # imagine pentru care AM incercat EXIF/XMP/nume si n-am gasit nimic — pentru
-    # orice alt tip de fisier (video, pdf, etc.) nu s-a incercat niciodata
-    # altceva decat data fisierului, deci nu e nimic "incert" de semnalat.
-    ext = os.path.splitext(cale)[1].lower().lstrip('.')
-    incerta = False
-    if ext in EXTENSII_EXIF:
-        d = data_exif(cale) or data_din_nume(os.path.splitext(os.path.basename(cale))[0])
-        if d:
-            return d, False
-        incerta = True
-    s = os.stat(cale)
-    fallback = datetime.fromtimestamp(s.st_birthtime) if hasattr(s, "st_birthtime") \
-        else datetime.fromtimestamp(s.st_mtime)
-    return fallback, incerta
+    """Intoarce (data, incredere, explicatie) — increderea e 0-100, dupa cate surse
+    independente confirma data. None = alt tip decat poza/video: acolo nu exista
+    decat data fisierului, deci nu e nimic de confruntat."""
+    nume, ext = os.path.splitext(os.path.basename(cale))
+    ext    = ext.lower().lstrip('.')
+    s      = os.stat(cale)
+    fisier = datetime.fromtimestamp(getattr(s, "st_birthtime", s.st_mtime))
+    e_poza = ext in EXTENSII_EXIF
+    if not e_poza and ext not in EXTENSII_VIDEO:
+        return fisier, None, ""
+
+    din_nume = data_din_nume(nume)
+    if e_poza: meta = data_exif(cale)
+    else:      meta = data_mp4(cale) if ext in EXTENSII_MP4 else None
+
+    # o zi toleranta: diferente de fus orar (numele unui video e local sau UTC)
+    def aceeasi_zi(a, b): return abs((a.date() - b.date()).days) <= 1
+    if meta and din_nume:
+        if aceeasi_zi(meta, din_nume):
+            return (meta if e_poza else din_nume), 100, "numele și metadatele coincid"
+        # La video, un re-export rescrie data interna cu una mai noua; la poze,
+        # EXIF pastreaza data fotografierii, deci ramane sursa preferata
+        return (meta if e_poza else min(meta, din_nume)), 40, \
+            f"{din_nume:%Y-%m-%d} în nume, dar {meta:%Y-%m-%d} în metadate"
+    if meta: return meta, 80, "din metadate"
+    if din_nume:
+        # data modificarii, nu a crearii: ea se pastreaza la copiere
+        if aceeasi_zi(din_nume, datetime.fromtimestamp(s.st_mtime)):
+            return din_nume, 70, "din nume, confirmată de data fișierului"
+        return din_nume, 60, "doar din nume"
+    return fisier, 20, "doar data fișierului"
+
+def copiaza(sursa, dest):
+    # `dest` nu exista dinainte (rezolva_conflict), deci ce ramane dupa o eroare
+    # e doar copia trunchiata — cu nume normal ar parea un fisier bun
+    try: shutil.copy2(sursa, dest)
+    except BaseException:
+        try: os.remove(dest)
+        except OSError: pass
+        raise
+
+def muta(sursa, dest):
+    # intre discuri diferite, mutarea e o copiere urmata de stergere
+    shutil.move(sursa, dest, copy_function=copiaza)
+
+def verifica_spatiu(src, dest, muta_fisiere, marimi):
+    """Ridica OSError daca fisierele sigur nu incap in destinatie."""
+    dest = os.path.abspath(dest)
+    while not os.path.exists(dest):
+        parinte = os.path.dirname(dest)
+        if parinte == dest: return  # disc inexistent (Windows) — eroarea apare la copiere
+        dest = parinte
+    if muta_fisiere and os.stat(src).st_dev == os.stat(dest).st_dev: return
+    necesar, liber = sum(marimi), shutil.disk_usage(dest).free
+    if necesar > liber:
+        raise OSError(f"Spațiu insuficient în destinație: necesar {necesar / 1024**2:.1f} MB, "
+                      f"liber {liber / 1024**2:.1f} MB. Nu s-a modificat nimic.")
 
 def rezolva_conflict(cale, ocupate=None):
     # `ocupate` = destinatii deja planificate in aceeasi rulare; in dry-run
@@ -352,7 +426,7 @@ def anuleaza(nume_jurnal, progress_cb, stop_event=None):
                 else:
                     entry["marime"] = f"{os.path.getsize(la) / 1024:.1f} KB"
                     os.makedirs(os.path.dirname(de), exist_ok=True)
-                    shutil.move(la, de)
+                    muta(la, de)
                     # scoate folderele ramase goale in urma, fara baza insasi
                     baza = antet["destinatie"] if o["op"] == "mutat" else antet["sursa"]
                     sterge_goale_in_sus(os.path.dirname(la), baza)
@@ -390,6 +464,16 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         fisiere = [c for c in fisiere if os.path.dirname(c) not in dir_repo]
     # inainte de mutare, ca dry-run-ul sa vada exact aceleasi foldere
     goale = foldere_goale(src) if mod_organizare == "structura" else []
+    # Cu omitere de duplicate, cat se copiaza efectiv se afla abia pe parcurs
+    if not omit_dup:
+        marimi_necesare = []
+        for c in fisiere:
+            ext = os.path.splitext(c)[1].lower().lstrip('.') or "fara_extensie"
+            if (ext_inc and ext not in ext_inc) or ext in ext_exc: continue
+            try:    m = os.path.getsize(c)
+            except OSError: continue
+            if not (sterge_mici and m / 1024 < limita_kb): marimi_necesare.append(m)
+        verifica_spatiu(src, dest, metoda == "m", marimi_necesare)
     total   = len(fisiere)
     log     = []
     hashuri = {}
@@ -466,7 +550,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                         os.makedirs(bk, exist_ok=True)
                         cale_bk = rezolva_conflict(os.path.join(bk, nume))
                         id_op   = jurnal.adauga("backup+sters", cale, cale_bk)
-                        shutil.copy2(cale, cale_bk)
+                        copiaza(cale, cale_bk)
                     else:
                         id_op = jurnal.adauga("sters", cale)
                     os.remove(cale)
@@ -505,12 +589,15 @@ def organizeaza(cfg, progress_cb, stop_event=None):
 
         try:
             # 4. Calcul destinatie
-            incerta = False
+            incerta, motiv = False, ""
             if mod_organizare == "structura":
                 rel_dir  = os.path.dirname(os.path.relpath(cale, src))
                 folder_d = os.path.join(baza_dest, rel_dir) if rel_dir else baza_dest
             else:
-                data, incerta = obtine_data_creare(cale)
+                data, incredere, explicatie = obtine_data_creare(cale)
+                if incredere is not None:
+                    incerta = incredere < PRAG_INCREDERE
+                    motiv   = f"dată {incredere}% sigură: {explicatie}"
                 if separa_fara_data and incerta:
                     folder_d = os.path.join(dest, FOLDER_FARA_METADATA, ext_grup)
                 else:
@@ -525,12 +612,11 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 os.makedirs(folder_d, exist_ok=True)
                 if metoda == "m":
                     id_op = jurnal.adauga("mutat", cale, cale_dest)
-                    shutil.move(cale, cale_dest)
+                    muta(cale, cale_dest)
                 else:
-                    shutil.copy2(cale, cale_dest)
+                    copiaza(cale, cale_dest)
                 if omit_dup and h is not None: hashuri[h] = cale_dest
             status = "dry-run" if dry_run else actiune.lower()
-            motiv  = "fără dată în EXIF, XMP sau nume" if fara_meta else ""
             inregistreaza(entry, status, "procesat", dest=dest_rel, motiv=motiv)
             if fara_meta:
                 stats["fara_metadata"] += 1
@@ -951,7 +1037,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row" id="separa-fara-data-row">
         <div>
           <div class="switch-label">Separă fișierele fără dată sigură</div>
-          <div class="switch-sub">pozele fără dată în EXIF, XMP sau nume merg în fara_metadata/ în loc să fie datate după fișier</div>
+          <div class="switch-sub">pozele și videoclipurile cu data sub 50% sigură (lipsă sau contradictorie în nume și metadate) merg în fara_metadata/</div>
         </div>
         <label class="switch"><input type="checkbox" id="separa_fara_data"><span class="slider"></span></label>
       </div>
@@ -1217,7 +1303,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="stat-card yellow"> <div class="stat-num">${s.sters}</div>     <div class="stat-label">Șterse</div></div>
       <div class="stat-card purple"> <div class="stat-num">${s.duplicate}</div> <div class="stat-label">Duplicate</div></div>
       <div class="stat-card muted">  <div class="stat-num">${s.omis_ext}</div>  <div class="stat-label">Omise ext.</div></div>
-      <div class="stat-card yellow"> <div class="stat-num">${s.fara_metadata||0}</div> <div class="stat-label">Fără metadată</div></div>
+      <div class="stat-card yellow"> <div class="stat-num">${s.fara_metadata||0}</div> <div class="stat-label">Dată nesigură</div></div>
       <div class="stat-card red">    <div class="stat-num">${s.erori}</div>     <div class="stat-label">Erori</div></div>
     `;
     allData = res.log;
