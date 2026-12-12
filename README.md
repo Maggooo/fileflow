@@ -63,6 +63,7 @@ Source/                  Destination/
 
 - **Modern web UI** — opens automatically in your browser, no installation needed
 - **Copy or move** — choose what happens to the originals
+- **Multiple sources** — organize several folders (e.g. Pictures, Downloads and a USB stick) into one destination in a single run, with duplicates detected across all of them. Sources can't overlap; in folder-structure mode each one keeps its own folder, and each one can be undone separately
 - **Three organizing modes** — sort by extension/year/month, by year/month only, or mirror the source folder structure exactly (empty folders included, optionally with the source folder itself), with no reorganizing
 - **Scan & pick extensions** — click "Scanează sursa" to list every extension actually found in the source (with a file count for each) as clickable chips, instead of typing extensions by hand and risking a typo
 - **Filter by extension** — include only specific extensions or exclude others (e.g. `tmp log`); the chips above fill this in for you, but it stays editable as plain text too
@@ -73,7 +74,7 @@ Source/                  Destination/
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
 - **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
 - **Date confidence score** — for photos and videos, the dates found in metadata, the file name and the folder name (`2020-03 Greece`) are checked against each other and the report shows how certain the result is, and why: 100% when metadata and file name agree, 80% metadata only, 60% file name only, 55% folder name only, 45% when the metadata only has a last-modified or import date, 40% when metadata and file name contradict each other, 20% when only the file date is left. A second source that confirms the date raises the score; a folder that contradicts it lowers it, but never overrides a capture date or a file name
-- **Separate untrustworthy dates** — optionally, photos and videos scoring under 50% go into `fara_metadata/<ext>` (just `fara_metadata/` in year/month mode) instead of being sorted into a month that may be wrong
+- **Separate untrustworthy dates** — optionally, photos and videos scoring under 50% go into `fara_metadata/<ext>` (just `fara_metadata/` in year/month mode) instead of being sorted into a month that may be wrong; the results always show how many there are, even with this turned off
 - **Safe copies** — checks free space before starting (except when skipping duplicates, where the needed size isn't known in advance), and a copy that fails midway doesn't leave a truncated file behind
 - **Git repositories stay intact** — the two date-based modes leave any folder containing a git repo in place instead of scattering its files (use folder-structure mode to move one), and "delete small files" never touches files inside a repo
 - **Undo** — every move or delete is journaled to `~/.fileflow/jurnale/` before it happens, so a run can be reverted from the UI, even after a restart or crash. Undo never overwrites existing files and can be resumed. Copies are not journaled (the originals are untouched), and small files deleted without backup cannot be recovered
@@ -122,7 +123,7 @@ FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, s
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | Serves the web interface |
-| `/scaneaza` | GET | Scans the source folder and returns a count of files per extension plus the number of unreadable folders (requires token) |
+| `/scaneaza` | GET | Scans the source folders (repeat the `sursa` parameter for several) and returns a count of files per extension plus the number of unreadable folders and of HEIC photos whose date can't be read (requires token) |
 | `/start` | POST | Receives config and starts organizing in a background thread (requires token) |
 | `/stop` | POST | Requests cancellation of the running job (requires token) |
 | `/progress` | GET | Returns current state (progress + result) |

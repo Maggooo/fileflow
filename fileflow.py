@@ -45,7 +45,8 @@ def hash_fisier(cale, bloc=65536):
     return h.hexdigest()
 
 # Doar formatele care pot contine EXIF — evita Image.open pe video/arhive mari
-EXTENSII_EXIF = {"jpg", "jpeg", "tif", "tiff", "png", "webp", "heic", "heif"}
+EXTENSII_HEIC = {"heic", "heif"}
+EXTENSII_EXIF = {"jpg", "jpeg", "tif", "tiff", "png", "webp"} | EXTENSII_HEIC
 
 EXIF_SUBIFD             = 0x8769  # pointer catre Exif SubIFD in IFD0
 TAG_DATETIME_ORIGINAL   = 36867   # traieste in Exif SubIFD, nu in IFD0
@@ -280,15 +281,17 @@ def muta(sursa, dest):
     # intre discuri diferite, mutarea e o copiere urmata de stergere
     shutil.move(sursa, dest, copy_function=copiaza)
 
-def verifica_spatiu(src, dest, muta_fisiere, marimi):
-    """Ridica OSError daca fisierele sigur nu incap in destinatie."""
+def verifica_spatiu(dest, muta_fisiere, marimi):
+    """Ridica OSError daca fisierele sigur nu incap. marimi = {sursa: total octeti}"""
     dest = os.path.abspath(dest)
     while not os.path.exists(dest):
         parinte = os.path.dirname(dest)
         if parinte == dest: return  # disc inexistent (Windows) — eroarea apare la copiere
         dest = parinte
-    if muta_fisiere and os.stat(src).st_dev == os.stat(dest).st_dev: return
-    necesar, liber = sum(marimi), shutil.disk_usage(dest).free
+    disc = os.stat(dest).st_dev
+    # pe acelasi disc, mutarea e doar o redenumire
+    necesar = sum(m for src, m in marimi.items() if not (muta_fisiere and os.stat(src).st_dev == disc))
+    liber   = shutil.disk_usage(dest).free
     if necesar > liber:
         raise OSError(f"Spațiu insuficient în destinație: necesar {necesar / 1024**2:.1f} MB, "
                       f"liber {liber / 1024**2:.1f} MB. Nu s-a modificat nimic.")
@@ -336,15 +339,16 @@ def foldere_goale(src):
         dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
     return out
 
-def marimi_destinatie(dest, src):
+def marimi_destinatie(dest, surse):
     """{marime: [cai]} pentru fisierele aflate deja in destinatie."""
     out = {}
-    stat_src = os.stat(src)
+    stat_surse = [os.stat(src) for src in surse]
     for r, dirs, fs in os.walk(dest):
         try:
-            # Sursa poate fi in interiorul destinatiei — altfel fiecare fisier
+            # O sursa poate fi in interiorul destinatiei — altfel fiecare fisier
             # ar fi "duplicatul" lui insusi si nu s-ar mai procesa nimic
-            if os.path.samestat(os.stat(r), stat_src):
+            stat_r = os.stat(r)
+            if any(os.path.samestat(stat_r, s) for s in stat_surse):
                 dirs[:] = []
                 continue
         except OSError: continue
@@ -357,9 +361,18 @@ def marimi_destinatie(dest, src):
             except OSError: pass
     return out
 
-def baza_structura(sursa, dest, include_sursa):
-    # Radacina sub care modul "structura" reproduce arborele sursei
-    return os.path.join(dest, os.path.basename(os.path.abspath(sursa))) if include_sursa else dest
+def baze_structura(surse, dest, include_sursa):
+    """{sursa: radacina sub care modul "structura" ii reproduce arborele}"""
+    if not include_sursa: return {src: dest for src in surse}
+    baze, folosite = {}, set()
+    for src in surse:
+        # /a/Poze si /b/Poze raman separate: Poze si Poze_2
+        nume = unic = os.path.basename(os.path.abspath(src))
+        i = 2
+        while unic.lower() in folosite: unic, i = f"{nume}_{i}", i + 1
+        folosite.add(unic.lower())
+        baze[src] = os.path.join(dest, unic)
+    return baze
 
 def parseaza_extensii(text):
     # Accepta si ".tmp", "TMP", "*.tmp" sau "log,tmp" — altfel un filtru scris
@@ -503,7 +516,7 @@ def anuleaza(nume_jurnal, progress_cb, stop_event=None):
             "oprit": oprit, "dir_inaccesibile": 0}
 
 def organizeaza(cfg, progress_cb, stop_event=None):
-    src     = cfg["sursa"]
+    surse   = cfg.get("surse") or [cfg["sursa"]]
     dest    = cfg["destinatie"]
     metoda  = cfg["metoda"]
     dry_run = cfg.get("dry_run", False)
@@ -517,31 +530,40 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     omit_dup       = cfg.get("omit_duplicate", False)
     mod_organizare = cfg.get("mod_organizare", "ext")
     separa_fara_data = cfg.get("separa_fara_data", False)
-    baza_dest      = baza_structura(src, dest, cfg.get("include_sursa", False))
+    baze_dest      = baze_structura(surse, dest, cfg.get("include_sursa", False))
 
-    fisiere, dir_inaccesibile, dir_repo = colecteaza_fisiere(src)
+    fisiere, dir_inaccesibile, dir_repo = [], 0, {}  # fisiere = [(sursa, cale)]
+    for src in surse:
+        gasite, inaccesibile, repo = colecteaza_fisiere(src)
+        fisiere += [(src, c) for c in gasite]
+        dir_inaccesibile += inaccesibile
+        dir_repo.update(repo)
     # Sortarea dupa extensie/data ar imprastia un repo git — acolo ramane intreg pe loc
     repouri = Counter()
     if mod_organizare != "structura" and dir_repo:
-        repouri = Counter(dir_repo[d] for d in map(os.path.dirname, fisiere) if d in dir_repo)
-        fisiere = [c for c in fisiere if os.path.dirname(c) not in dir_repo]
+        repouri = Counter((s, dir_repo[os.path.dirname(c)]) for s, c in fisiere
+                          if os.path.dirname(c) in dir_repo)
+        fisiere = [(s, c) for s, c in fisiere if os.path.dirname(c) not in dir_repo]
     # inainte de mutare, ca dry-run-ul sa vada exact aceleasi foldere
-    goale = foldere_goale(src) if mod_organizare == "structura" else []
+    goale = [(s, r) for s in surse for r in foldere_goale(s)] if mod_organizare == "structura" else []
     # Cu omitere de duplicate, cat se copiaza efectiv se afla abia pe parcurs
     if not omit_dup:
-        marimi_necesare = []
-        for c in fisiere:
+        marimi_necesare = Counter()
+        for src, c in fisiere:
             ext = os.path.splitext(c)[1].lower().lstrip('.') or "fara_extensie"
             if (ext_inc and ext not in ext_inc) or ext in ext_exc: continue
             try:    m = os.path.getsize(c)
             except OSError: continue
-            if not (sterge_mici and m / 1024 < limita_kb): marimi_necesare.append(m)
-        verifica_spatiu(src, dest, metoda == "m", marimi_necesare)
+            if not (sterge_mici and m / 1024 < limita_kb): marimi_necesare[src] += m
+        verifica_spatiu(dest, metoda == "m", marimi_necesare)
     total   = len(fisiere)
     log     = []
     hashuri = {}
     ocupate = set()
-    jurnal  = Jurnal(src, dest)
+    # cate un jurnal de sursa: fiecare se poate anula separat, chiar daca
+    # discul alteia nu mai e conectat
+    jurnale = {src: Jurnal(src, dest) for src in surse}
+    heic_necitite = 0
     oprit   = False
     stats   = {"procesat": 0, "sters": 0, "duplicate": 0, "omis_ext": 0, "erori": 0,
                "fara_metadata": 0}
@@ -550,8 +572,8 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     marimi = Counter()
     in_dest, hashuri_dest = {}, {}  # ce exista in destinatie dinainte de rulare
     if omit_dup:
-        in_dest = marimi_destinatie(dest, src)
-        for c in fisiere:
+        in_dest = marimi_destinatie(dest, surse)
+        for _, c in fisiere:
             try:    marimi[os.path.getsize(c)] += 1
             except OSError: pass
 
@@ -560,15 +582,16 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         log.append(entry)
         if stat_key: stats[stat_key] += 1
 
-    for radacina, nr in repouri.items():
-        inregistreaza({"fisier": os.path.basename(radacina) + "/", "dest": "", "marime": ""},
+    for (src, radacina), nr in repouri.items():
+        inregistreaza({"fisier": os.path.basename(radacina) + "/", "dest": "", "marime": "", "sursa": src},
                       "omis-git", None,
                       motiv=f"repo git ({nr} fișiere), lăsat pe loc — se mută doar cu structura păstrată")
 
-    for idx, cale in enumerate(fisiere):
+    for idx, (src, cale) in enumerate(fisiere):
         if stop_event is not None and stop_event.is_set():
             oprit = True
             break
+        jurnal    = jurnale[src]
         nume      = os.path.basename(cale)
         ext_bruta = os.path.splitext(nume)[1].lower().lstrip('.')
         ext_grup  = ext_bruta or "fara_extensie"
@@ -578,7 +601,8 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         e_link     = os.path.islink(cale)
         marime_kb = marime_b / 1024
         marime_str = f"{marime_kb:.1f} KB"
-        entry = {"fisier": nume, "dest": "", "marime": marime_str, "motiv": "", "status": ""}
+        entry = {"fisier": nume, "dest": "", "marime": marime_str, "motiv": "", "status": "",
+                 "sursa": src}
         h = None
         id_op = None  # operatia din jurnal, de inchis daca esueaza
 
@@ -655,8 +679,9 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             incerta, motiv = False, ""
             if mod_organizare == "structura":
                 rel_dir  = os.path.dirname(os.path.relpath(cale, src))
-                folder_d = os.path.join(baza_dest, rel_dir) if rel_dir else baza_dest
+                folder_d = os.path.join(baze_dest[src], rel_dir) if rel_dir else baze_dest[src]
             else:
+                if ext_bruta in EXTENSII_HEIC and not HEIF_DISPONIBIL: heic_necitite += 1
                 data, incredere, explicatie = obtine_data_creare(cale, src)
                 if incredere is not None:
                     incerta = incredere < PRAG_INCREDERE
@@ -669,7 +694,6 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             cale_dest  = rezolva_conflict(os.path.join(folder_d, nume), ocupate)
             ocupate.add(cale_dest)
             dest_rel   = os.path.relpath(cale_dest, dest)
-            fara_meta  = separa_fara_data and incerta
 
             # 5. Copiere / Mutare
             if not dry_run:
@@ -682,7 +706,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                 if omit_dup and h is not None: hashuri[h] = cale_dest
             status = "dry-run" if dry_run else actiune.lower()
             inregistreaza(entry, status, "procesat", dest=dest_rel, motiv=motiv)
-            if fara_meta:
+            if incerta:  # si cand nu se separa: numarul arata cate date sunt nesigure
                 stats["fara_metadata"] += 1
         except Exception as e:
             # Originalul n-a ajuns in destinatie — nu-l lasa sa "acopere"
@@ -694,11 +718,12 @@ def organizeaza(cfg, progress_cb, stop_event=None):
 
     # Folderele goale fac parte din structura — le reproducem in destinatie
     nereproduse = set()
-    for r in ([] if oprit else goale):
-        folder_d = os.path.join(baza_dest, os.path.relpath(r, src))
+    for src, r in ([] if oprit else goale):
+        jurnal   = jurnale[src]
+        folder_d = os.path.join(baze_dest[src], os.path.relpath(r, src))
         if os.path.isdir(folder_d): continue
         entry = {"fisier": os.path.basename(r) + "/", "dest": os.path.relpath(folder_d, dest),
-                 "marime": "", "motiv": "folder gol", "status": ""}
+                 "marime": "", "motiv": "folder gol", "status": "", "sursa": src}
         id_op = None
         try:
             if os.path.lexists(folder_d):
@@ -714,35 +739,61 @@ def organizeaza(cfg, progress_cb, stop_event=None):
 
     # Curatare directoare goale (nu si dupa oprire manuala)
     if metoda == "m" and not dry_run and not oprit:
-        for r, _, _ in os.walk(src, topdown=False):
+        for src, r in [(s, r) for s in surse for r, _, _ in os.walk(s, topdown=False)]:
             if r == src or r in nereproduse: continue
             # fara refs/ si objects/, chiar goale, git nu mai recunoaste repo-ul
             if mod_organizare != "structura" and r in dir_repo: continue
             try:
                 os.rmdir(r)
-                jurnal.adauga("folder", r)
+                jurnale[src].adauga("folder", r)
             except OSError: pass
-    jurnal.termina()
+    for jurnal in jurnale.values(): jurnal.termina()
 
     return {"log": log, "stats": stats, "actiune": actiune, "dry_run": dry_run,
-            "oprit": oprit, "dir_inaccesibile": dir_inaccesibile}
+            "oprit": oprit, "dir_inaccesibile": dir_inaccesibile,
+            "nr_surse": len(surse), "heic_necitite": heic_necitite}
+
+def e_in(cale, folder):
+    """cale e chiar folder sau in interiorul lui (ambele trecute prin realpath)."""
+    # join(..., '') adauga separatorul o singura data, corect si pentru "/"
+    return cale == folder or cale.startswith(os.path.join(folder, ''))
+
+def verifica_surse(surse):
+    """Intoarce un mesaj de eroare sau None."""
+    if not surse:
+        return 'Sursa este obligatorie'
+    for src in surse:
+        if not os.path.isdir(src):
+            return f'Sursa nu exista: {src}'
+    # Altfel aceleasi fisiere ar fi procesate de doua ori
+    reale = [os.path.realpath(src) for src in surse]
+    for i, a in enumerate(reale):
+        for j, b in enumerate(reale):
+            if i != j and e_in(a, b):
+                return f'Sursele se suprapun: {surse[i]} e deja inclusa in {surse[j]}'
+    return None
 
 def valideaza_cfg(cfg):
     """Normalizeaza cfg in-place; intoarce un mesaj de eroare sau None."""
-    sursa = os.path.expanduser(str(cfg.get("sursa", "")))
+    # "surse" = lista; "sursa" = forma veche, cu un singur folder
+    surse = cfg.get("surse", [cfg.get("sursa", "")])
+    if not isinstance(surse, list):
+        return 'surse trebuie sa fie o lista'
+    surse = [os.path.expanduser(str(src)) for src in surse if src]
     dest  = os.path.expanduser(str(cfg.get("destinatie", "")))
-    if not os.path.isdir(sursa):
-        return f'Sursa nu exista: {sursa}'
+    eroare = verifica_surse(surse)
+    if eroare:
+        return eroare
     if not dest:
         return 'Destinatia este obligatorie'
     # realpath, nu abspath: destinatia poate fi un symlink catre interiorul sursei
     # si destinatia FINALA: /a/Poze pus in /a cu folderul sursa inclus ajunge tot in /a/Poze
-    include_sursa = bool(cfg.get("include_sursa")) and cfg.get("mod_organizare") == "structura"
-    abs_sursa = os.path.realpath(sursa)
-    abs_dest  = os.path.realpath(baza_structura(sursa, dest, include_sursa))
-    # join(..., '') adauga separatorul o singura data, corect si pentru sursa "/"
-    if abs_dest == abs_sursa or abs_dest.startswith(os.path.join(abs_sursa, '')):
-        return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
+    # Cu mai multe surse, structura pastreaza mereu folderul sursa, ca sa nu se amestece
+    include_sursa = (bool(cfg.get("include_sursa")) or len(surse) > 1) \
+        and cfg.get("mod_organizare") == "structura"
+    for baza in baze_structura(surse, dest, include_sursa).values():
+        if any(e_in(os.path.realpath(baza), os.path.realpath(src)) for src in surse):
+            return 'Destinatia nu poate fi sursa sau un subfolder al sursei'
     if cfg.get("metoda") not in ("c", "m"):
         return 'Metoda invalida (asteptat "c" sau "m")'
     if cfg.get("mod_organizare", "ext") not in ("ext", "an", "structura"):
@@ -751,11 +802,10 @@ def valideaza_cfg(cfg):
         cfg["limita_kb"] = float(cfg.get("limita_kb", LIMITA_MARIME_KB))
     except (TypeError, ValueError):
         return 'limita_kb trebuie sa fie un numar'
-    cfg["sursa"], cfg["destinatie"] = sursa, dest
+    cfg["surse"], cfg["destinatie"], cfg["include_sursa"] = surse, dest, include_sursa
     cfg["ext_include"] = str(cfg.get("ext_include", ""))
     cfg["ext_exclude"] = str(cfg.get("ext_exclude", ""))
-    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate", "separa_fara_data",
-              "include_sursa"):
+    for k in ("dry_run", "sterge_mici", "backup_mici", "omit_duplicate", "separa_fara_data"):
         cfg[k] = bool(cfg.get(k, False))
     return None
 
@@ -1021,7 +1071,8 @@ HTML = r"""<!DOCTYPE html>
       <div class="card-title">01 — Căi</div>
       <div class="field">
         <label>Sursă</label>
-        <input type="text" id="sursa" placeholder="/home/user/Downloads">
+        <div id="surse"><input type="text" class="sursa" placeholder="/home/user/Downloads"></div>
+        <button type="button" class="btn-back" style="margin-top:8px" onclick="adaugaSursa()">+ Adaugă sursă</button>
       </div>
       <div class="field">
         <label>Destinație</label>
@@ -1062,7 +1113,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row" id="include-sursa-row" style="opacity:.3;pointer-events:none">
         <div>
           <div class="switch-label">Include și folderul sursă</div>
-          <div class="switch-sub">Poze/ ajunge ca destinație/Poze/..., nu doar conținutul lui</div>
+          <div class="switch-sub">Poze/ ajunge ca destinație/Poze/..., nu doar conținutul lui (mereu pornit la mai multe surse)</div>
         </div>
         <label class="switch"><input type="checkbox" id="include_sursa"><span class="slider"></span></label>
       </div>
@@ -1165,6 +1216,7 @@ HTML = r"""<!DOCTYPE html>
               <th onclick="sorteaza('fisier')">Fișier <span class="sa">↕</span></th>
               <th onclick="sorteaza('dest')">Destinație <span class="sa">↕</span></th>
               <th onclick="sorteaza('marime')">Mărime <span class="sa">↕</span></th>
+              <th id="th-sursa" onclick="sorteaza('sursa')">Sursă <span class="sa">↕</span></th>
               <th>Motiv</th>
             </tr>
           </thead>
@@ -1196,6 +1248,7 @@ HTML = r"""<!DOCTYPE html>
   const PER = 50;
   let activeFilter = 'toate', searchTerm = '';
   let pollIv = null;
+  let maiMulteSurse = false;
 
   function setMetoda(btn) {
     btn.parentElement.querySelectorAll('.toggle-btn').forEach(b => b.classList.remove('active'));
@@ -1217,11 +1270,28 @@ HTML = r"""<!DOCTYPE html>
     rowSursa.style.pointerEvents = modOrganizare === 'structura' ? 'auto' : 'none';
   }
 
+  function adaugaSursa() {
+    const rand = document.createElement('div');
+    rand.style.cssText = 'display:flex;gap:8px;margin-top:8px';
+    rand.innerHTML = '<input type="text" class="sursa" placeholder="/media/user/stick">' +
+      '<button type="button" class="btn-back" style="margin:0" title="Scoate sursa" onclick="this.parentElement.remove()">✕</button>';
+    document.getElementById('surse').appendChild(rand);
+    rand.firstChild.focus();
+  }
+
+  function citesteSurse() {
+    return [...document.querySelectorAll('.sursa')].map(i => i.value.trim()).filter(Boolean);
+  }
+
+  function notaHeic(nr) {
+    return `⚠ Poze HEIC (iPhone) cu data EXIF necitită: ${nr} — lipsește pillow-heif`;
+  }
+
   async function scaneazaExtensii() {
-    const sursa = document.getElementById('sursa').value.trim();
-    if (!sursa) { toast('Completează sursa înainte de scanare!', 'err'); return; }
+    const surse = citesteSurse();
+    if (!surse.length) { toast('Completează sursa înainte de scanare!', 'err'); return; }
     try {
-      const r = await fetch('/scaneaza?sursa=' + encodeURIComponent(sursa), {
+      const r = await fetch('/scaneaza?' + surse.map(s => 'sursa=' + encodeURIComponent(s)).join('&'), {
         headers: {'X-FileFlow-Token': TOKEN}
       });
       if (!r.ok) throw new Error(await r.text());
@@ -1232,7 +1302,8 @@ HTML = r"""<!DOCTYPE html>
       if (!rezultat.extensii.length) { cont.innerHTML = '<span class="switch-sub">Niciun fișier găsit în sursă.</span>'; return; }
       cont.innerHTML = rezultat.extensii.map(it =>
         `<button type="button" class="filter-btn active" data-ext="${esc(it.ext)}" onclick="toggleExt(this)">${esc(it.ext)} (${it.nr})</button>`
-      ).join('');
+      ).join('') + (rezultat.heic_necitite ?
+        `<div class="switch-sub" style="width:100%;color:var(--yellow)">${notaHeic(rezultat.heic_necitite)}</div>` : '');
       syncExtInclude();
     } catch(e) {
       toast('Eroare scanare: ' + e.message, 'err');
@@ -1266,12 +1337,12 @@ HTML = r"""<!DOCTYPE html>
   }
 
   async function startOrganizare() {
-    const sursa = document.getElementById('sursa').value.trim();
+    const surse = citesteSurse();
     const dest  = document.getElementById('destinatie').value.trim();
-    if (!sursa || !dest) { toast('Completează sursa și destinația!', 'err'); return; }
+    if (!surse.length || !dest) { toast('Completează sursa și destinația!', 'err'); return; }
 
     const cfg = {
-      sursa, destinatie: dest, metoda,
+      surse, destinatie: dest, metoda,
       mod_organizare: modOrganizare,
       ext_include:    document.getElementById('ext_include').value.trim(),
       ext_exclude:    document.getElementById('ext_exclude').value.trim(),
@@ -1357,11 +1428,18 @@ HTML = r"""<!DOCTYPE html>
       eb.style.display = 'inline-block';
     }
     if (res.oprit) document.getElementById('stop-badge').style.display = 'inline-block';
-    if (res.dir_inaccesibile > 0) {
+    const avertismente = [];
+    if (res.dir_inaccesibile > 0)
+      avertismente.push(`⚠ ${res.dir_inaccesibile} foldere nu au putut fi citite (permisiuni)`);
+    if (res.heic_necitite > 0) avertismente.push(notaHeic(res.heic_necitite));
+    if (avertismente.length) {
       const wb = document.getElementById('warn-banner');
-      wb.textContent = `⚠ ${res.dir_inaccesibile} foldere nu au putut fi citite (permisiuni)`;
+      wb.textContent = avertismente.join(' · ');
       wb.style.display = 'inline-block';
     }
+    // coloana Sursa spune ceva doar cand sunt mai multe
+    maiMulteSurse = res.nr_surse > 1;
+    document.getElementById('th-sursa').style.display = maiMulteSurse ? '' : 'none';
     const s = res.stats;
     document.getElementById('stats-grid').innerHTML = `
       <div class="stat-card green">  <div class="stat-num">${s.procesat}</div>  <div class="stat-label">${res.actiune || 'Procesate'}</div></div>
@@ -1423,6 +1501,7 @@ HTML = r"""<!DOCTYPE html>
         <td class="fn" title="${esc(r.fisier)}">${esc(r.fisier)}</td>
         <td class="dp" title="${esc(r.dest)}">${esc(r.dest)||'—'}</td>
         <td class="sz">${esc(r.marime)}</td>
+        ${maiMulteSurse ? `<td class="dp" title="${esc(r.sursa||'')}">${esc((r.sursa||'').split(/[\\/]/).filter(Boolean).slice(-2).join('/'))}</td>` : ''}
         <td style="font-size:11px;color:var(--muted)">${esc(r.motiv||'')}</td>
       </tr>`).join('');
     const pages = Math.ceil(filteredData.length/PER);
@@ -1458,7 +1537,7 @@ HTML = r"""<!DOCTYPE html>
   function sorteaza(col) {
     if (sortCol===col) sortAsc=!sortAsc; else { sortCol=col; sortAsc=true; }
     document.querySelectorAll('thead th').forEach(th=>th.classList.remove('sorted'));
-    const idx = ['status','fisier','dest','marime'].indexOf(col);
+    const idx = ['status','fisier','dest','marime','sursa'].indexOf(col);
     if (idx>=0) {
       const th = document.querySelectorAll('thead th')[idx];
       th.classList.add('sorted');
@@ -1516,8 +1595,6 @@ class Handler(BaseHTTPRequestHandler):
             if not PIL_DISPONIBIL:
                 lipsa = ('EXIF indisponibil — pozele se sortează după data din nume '
                          'sau a fișierului (pip install pillow)')
-            elif not HEIF_DISPONIBIL:
-                lipsa = 'fără EXIF din poze HEIC/iPhone (pip install pillow-heif)'
             nota_pil = lipsa and f' &middot; <span style="color:var(--yellow)">{lipsa}</span>'
             pagina = HTML.replace('__TOKEN__', TOKEN).replace('__PIL_NOTA__', nota_pil)
             self._send(200, 'text/html; charset=utf-8', pagina.encode())
@@ -1534,20 +1611,25 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/scaneaza':
             if not self._token_valid():
                 self._send(403, 'text/plain', b'Token invalid'); return
-            sursa = os.path.expanduser(parse_qs(urlparse(self.path).query).get('sursa', [''])[0])
-            if not os.path.isdir(sursa):
-                self._send(400, 'text/plain', f'Sursa nu exista: {sursa}'.encode()); return
-            fisiere, dir_inaccesibile, _ = colecteaza_fisiere(sursa)
-            contor = Counter()
-            for cale in fisiere:
-                ext = os.path.splitext(cale)[1].lower().lstrip('.') or 'fara_extensie'
-                contor[ext] += 1
+            # parametrul se repeta pentru mai multe surse: ?sursa=/a&sursa=/b
+            surse = [os.path.expanduser(s) for s in parse_qs(urlparse(self.path).query).get('sursa', [])]
+            eroare = verifica_surse(surse)
+            if eroare:
+                self._send(400, 'text/plain', eroare.encode()); return
+            contor, dir_inaccesibile = Counter(), 0
+            for sursa in surse:
+                fisiere, inaccesibile, _ = colecteaza_fisiere(sursa)
+                dir_inaccesibile += inaccesibile
+                for cale in fisiere:
+                    ext = os.path.splitext(cale)[1].lower().lstrip('.') or 'fara_extensie'
+                    contor[ext] += 1
             rezultat = {
                 "extensii": sorted(
                     ({"ext": e, "nr": n} for e, n in contor.items()),
                     key=lambda x: -x["nr"]
                 ),
                 "dir_inaccesibile": dir_inaccesibile,
+                "heic_necitite": 0 if HEIF_DISPONIBIL else sum(contor[e] for e in EXTENSII_HEIC),
             }
             self._send(200, 'application/json', json.dumps(rezultat).encode())
         elif path == '/jurnale':

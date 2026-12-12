@@ -31,7 +31,8 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
   Copy and move files only through `copiaza`/`muta`, never `shutil` directly:
   they remove the truncated file left behind by an interrupted copy.
 - **Undo journal** (`Jurnal`, `citeste_jurnal`, `lista_jurnale`, `anuleaza`) —
-  one JSONL file per run in `~/.fileflow/jurnale/`. Anything that removes a file
+  one JSONL file per source folder per run in `~/.fileflow/jurnale/`
+  (`cfg["surse"]` is a list; `valideaza_cfg` rejects overlapping sources). Anything that removes a file
   from the source must call `jurnal.adauga(...)` *before* touching the disk, and
   `inchide_op` if the operation then fails. `anuleaza` must never overwrite.
 - **`HTML`** — the entire frontend (HTML/CSS/JS) as one triple-quoted string,

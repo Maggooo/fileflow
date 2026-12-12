@@ -208,6 +208,83 @@ class TestStructura(Baza):
         self.assertEqual(self.arbore(self.s), ["gol/"])
 
 
+class TestSurseMultiple(Baza):
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = (os.path.join(self.tmp, x, "Poze") for x in "ab")
+        os.makedirs(self.a); os.makedirs(self.b)
+
+    def cfg(self, **kw):
+        return {"surse": [self.a, self.b], "destinatie": self.d, "metoda": "c", **kw}
+
+    def test_o_singura_rulare_cu_undo_pe_sursa(self):
+        self.scrie("x/f.txt", b"1", self.a); self.scrie("f.txt", b"22", self.b)
+        initial = self.arbore(self.a), self.arbore(self.b)
+        dry, real = self.ruleaza(metoda="m", dry_run=True), self.ruleaza(metoda="m")
+        self.assertEqual([e["dest"] for e in dry["log"]], [e["dest"] for e in real["log"]])
+        self.assertEqual([e["sursa"] for e in real["log"]], [self.a, self.b])
+        self.assertEqual((real["stats"]["procesat"], len(self.fisiere(self.d))), (2, 2))
+        self.assertEqual((self.arbore(self.a), self.arbore(self.b)), ([], []))
+        jurnale = F.lista_jurnale()
+        self.assertEqual({j["sursa"] for j in jurnale}, {self.a, self.b})
+        for j in jurnale: F.anuleaza(j["id"], lambda *a: None)
+        self.assertEqual((self.arbore(self.a), self.arbore(self.b)), initial)
+        self.assertEqual((self.citeste("x/f.txt", self.a), self.citeste("f.txt", self.b)), (b"1", b"22"))
+
+    def test_duplicate_intre_surse(self):
+        self.scrie("1.txt", b"la fel", self.a); self.scrie("2.txt", b"la fel", self.b)
+        for dry in (True, False):
+            r = self.ruleaza(omit_duplicate=True, dry_run=dry)
+            self.assertEqual((r["stats"]["procesat"], r["stats"]["duplicate"]), (1, 1))
+        # sursele aflate in destinatie nu sunt propriile lor duplicate
+        r = self.ruleaza(omit_duplicate=True, destinatie=self.tmp, dry_run=True)
+        self.assertEqual(r["stats"]["duplicate"], 2)  # cu copia din self.d
+        shutil.rmtree(self.d)
+        r = self.ruleaza(omit_duplicate=True, destinatie=self.tmp, dry_run=True)
+        self.assertEqual(r["stats"]["procesat"], 1)
+
+    def test_structura_nu_amesteca_foldere_cu_acelasi_nume(self):
+        self.scrie("f.txt", baza=self.a); self.scrie("f.txt", baza=self.b)
+        os.makedirs(os.path.join(self.b, "gol"))
+        self.ruleaza(mod_organizare="structura", metoda="m")
+        self.assertEqual(self.arbore(self.d),
+                         ["Poze/", "Poze/f.txt", "Poze_2/", "Poze_2/f.txt", "Poze_2/gol/"])
+
+    def test_backup_ramane_in_sursa_lui(self):
+        self.scrie("a.txt", baza=self.a); self.scrie("b.txt", baza=self.b)
+        self.ruleaza(sterge_mici=True, backup_mici=True)
+        self.assertEqual(self.fisiere(self.a), [F.FOLDER_BACKUP + "/a.txt"])
+        self.assertEqual(self.fisiere(self.b), [F.FOLDER_BACKUP + "/b.txt"])
+
+    def test_spatiul_se_aduna(self):
+        self.scrie("a.bin", MARE, self.a); self.scrie("b.bin", MARE, self.b)
+        with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=len(MARE) + 1)):
+            with self.assertRaisesRegex(OSError, "Spațiu insuficient"): self.ruleaza()
+
+    def test_validare(self):
+        def eroare(**kw): return F.valideaza_cfg(self.cfg(**kw))
+        self.assertIsNone(eroare())
+        sub = os.path.join(self.a, "sub"); os.makedirs(sub)
+        for surse in ([self.a, sub], [sub, self.a], [self.a, self.a + os.sep]):
+            self.assertIn("suprapun", eroare(surse=surse))
+        self.assertIsNone(eroare(surse=[self.a, "", self.b]))
+        for surse in ([], [""], "text", [self.a, "/nu/exista"]):
+            self.assertTrue(eroare(surse=surse), surse)
+        self.assertTrue(eroare(destinatie=os.path.join(self.b, "d")))
+        # structura ar pune Poze peste una dintre surse
+        self.assertTrue(eroare(destinatie=os.path.dirname(self.b), mod_organizare="structura"))
+
+
+class TestAvertismentHeic(Baza):
+    def test_numara_doar_pozele_heic_procesate(self):
+        self.scrie("a.heic"); self.scrie("b.HEIF"); self.scrie("c.jpg")
+        for disponibil, kw, asteptat in ((False, {}, 2), (False, dict(ext_exclude="heif"), 1),
+                                         (False, dict(mod_organizare="structura"), 0), (True, {}, 0)):
+            with self.subTest(disponibil=disponibil, **kw), \
+                    mock.patch.object(F, "HEIF_DISPONIBIL", disponibil):
+                self.assertEqual(self.ruleaza(dry_run=True, **kw)["heic_necitite"], asteptat)
+
+
 class TestDataDinNume(Baza):
     def test_nume_recunoscute(self):
         for nume in ("IMG-20240315-WA0001", "PXL_20240315_101112345", "IMG_20240315_101112",
@@ -315,7 +392,8 @@ class TestDataVideo(Baza):
             r = self.ruleaza(separa_fara_data=separa, dry_run=True)
             dest = [e["dest"] for e in r["log"]]
             self.assertEqual(sum(d.startswith(F.FOLDER_FARA_METADATA) for d in dest), nesigure)
-            self.assertEqual(r["stats"]["fara_metadata"], nesigure)
+            # contorul arata cate sunt nesigure si cand nu se separa
+            self.assertEqual(r["stats"]["fara_metadata"], 2)
             self.assertTrue(all("% sigură" in e["motiv"] for e in r["log"]))
 
     def test_mod_an_aduna_tipurile_la_un_loc(self):
@@ -626,6 +704,13 @@ class TestServer(Baza):
         self.scrie("a.txt")
         cod, corp = self.cere("/scaneaza?sursa=" + urllib.parse.quote(self.s))
         self.assertEqual((cod, json.loads(corp)["extensii"]), (200, [{"ext": "txt", "nr": 1}]))
+        alta = os.path.join(self.tmp, "alta")
+        self.scrie("b.txt", baza=alta); self.scrie("c.heic", baza=alta)
+        ruta = "/scaneaza?" + urllib.parse.urlencode({"sursa": [self.s, alta]}, doseq=True)
+        with mock.patch.object(F, "HEIF_DISPONIBIL", False):
+            d = json.loads(self.cere(ruta)[1])
+        self.assertEqual((d["extensii"][0], d["heic_necitite"]), ({"ext": "txt", "nr": 2}, 1))
+        self.assertEqual(self.cere("/scaneaza")[0], 400)
         self.assertEqual(self.cere("/start", self.cfg(metoda="m"))[0], 200)
         self.assertEqual(self.asteapta()["stats"]["procesat"], 1)
         jurnale = json.loads(self.cere("/jurnale")[1])
