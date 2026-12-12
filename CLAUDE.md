@@ -1,7 +1,8 @@
 # FileFlow
 
 File organizer with a self-contained web UI. Single Python file, zero required
-external dependencies (Pillow is optional, used only for EXIF photo dates).
+external dependencies (Pillow is optional, used only for EXIF/XMP photo dates;
+pillow-heif is optional on top of it, for HEIC).
 
 ## Running
 
@@ -20,8 +21,8 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
   `rezolva_conflict`, `colecteaza_fisiere`) — pure functions, no server
   dependency. This is where file-moving/copying/dedup/filtering behavior lives.
   `obtine_data_creare` returns `(data, incerta)` — `incerta=True` only when the
-  file is an image type (`EXTENSII_EXIF`) that had neither an EXIF nor an XMP
-  date, so the caller fell back to file mtime. Other file types never set
+  file is an image type (`EXTENSII_EXIF`) with no date in EXIF, XMP or its
+  file name (tried in that order), so the caller fell back to file mtime. Other file types never set
   `incerta` since no metadata was ever attempted for them. `organizeaza` uses
   this to route uncertain-date photos into `FOLDER_FARA_METADATA` when
   `separa_fara_data` is on, instead of silently trusting a possibly-wrong mtime.

@@ -4,7 +4,7 @@ Organizator de Fisiere — interfata web moderna, zero dependinte externe.
 Ruleaza: python3 fileflow.py
 """
 
-import os, shutil, hashlib, json, threading, webbrowser, secrets
+import os, re, shutil, hashlib, json, threading, webbrowser, secrets
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from collections import Counter
@@ -16,6 +16,14 @@ try:
     PIL_DISPONIBIL = True
 except ImportError:
     PIL_DISPONIBIL = False
+
+try:
+    # Pillow nu citeste singur HEIC (formatul implicit pe iPhone)
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    HEIF_DISPONIBIL = True
+except ImportError:
+    HEIF_DISPONIBIL = False
 
 LIMITA_MARIME_KB     = 50
 FOLDER_BACKUP        = "_backup_sters"
@@ -44,21 +52,34 @@ TAG_DATETIME_ORIGINAL   = 36867   # traieste in Exif SubIFD, nu in IFD0
 TAG_DATETIME_DIGITIZED  = 36868   # idem
 TAG_DATETIME            = 306     # IFD0 — "data ultimei modificari a fisierului"
 
+def citeste_data(text):
+    # EXIF ("2015:05:05 10:00:00") sau XMP ("2015-05-05T10:00:00Z", "2015-05").
+    # Doar ziua: organizarea foloseste anul si luna. "0000:00:00" si alte
+    # valori imposibile intorc None, ca sa se incerce sursa urmatoare.
+    m = re.match(r"\s*(\d{4})[:-](\d\d)(?:[:-](\d\d))?", str(text or ""))
+    if not m or int(m[1]) < 1800:
+        return None
+    try: return datetime(int(m[1]), int(m[2]), int(m[3] or 1))
+    except ValueError: return None
+
 def data_exif(cale):
     if not PIL_DISPONIBIL:
         return None
     try:
         with Image.open(cale) as img:
-            exif = img.getexif()
-            if exif:
+            try:
+                exif = img.getexif()
                 # img.getexif() intoarce doar IFD0; DateTimeOriginal e in sub-IFD-ul
                 # dedicat Exif, accesibil separat prin get_ifd — altfel nu e vazut
                 # niciodata, indiferent cate poze au de fapt data corecta in EXIF.
-                sub   = exif.get_ifd(EXIF_SUBIFD)
-                bruta = sub.get(TAG_DATETIME_ORIGINAL) or sub.get(TAG_DATETIME_DIGITIZED) \
-                    or exif.get(TAG_DATETIME)
-                if bruta:
-                    return datetime.strptime(bruta, "%Y:%m:%d %H:%M:%S")
+                sub  = exif.get_ifd(EXIF_SUBIFD)
+                data = citeste_data(sub.get(TAG_DATETIME_ORIGINAL)) \
+                    or citeste_data(sub.get(TAG_DATETIME_DIGITIZED)) \
+                    or citeste_data(exif.get(TAG_DATETIME))
+                if data:
+                    return data
+            except Exception:
+                pass  # EXIF corupt — XMP-ul poate fi totusi bun
             # Fara data in EXIF (sau fara EXIF deloc) — incearca pachetul XMP,
             # scris separat de unele unelte (ex. Windows Photo Gallery).
             return data_xmp(img)
@@ -71,42 +92,62 @@ XMP_SEMNATURA = b"http://ns.adobe.com/xap/1.0/"
 # unele unelte (ex. Windows Photo Gallery) scriu doar DateAcquired
 CAMPURI_DATA_XMP = ("DateTimeOriginal", "DateCreated", "CreateDate", "DateAcquired")
 
+def pachet_xmp(img):
+    # "xmp" la JPEG/WebP/TIFF/HEIC; cheia lunga e numele blocului text din PNG
+    brut = img.info.get("xmp") or img.info.get("XML:com.adobe.xmp")
+    if brut:
+        return brut.encode() if isinstance(brut, str) else brut
+    # Versiunile vechi de Pillow nu pun XMP-ul din JPEG in info
+    for segment, continut in getattr(img, "applist", ()):
+        semnatura, _, xml_bytes = continut.partition(b"\x00")
+        if segment == "APP1" and semnatura == XMP_SEMNATURA:
+            return xml_bytes
+    return None
+
 def data_xmp(img):
     # Pillow are Image.getxmp(), dar necesita pachetul optional defusedxml
     # (altfel intoarce mut {}) — parsam noi pachetul XMP brut cu stdlib,
     # ca sa nu adaugam o dependinta noua doar pentru un fallback de data.
-    for segment, continut in getattr(img, "applist", ()):
-        if segment != "APP1":
-            continue
-        semnatura, _, xml_bytes = continut.partition(b"\x00")
-        if semnatura != XMP_SEMNATURA:
-            continue
-        try:
-            radacina = ET.fromstring(xml_bytes)
-        except ET.ParseError:
-            return None
-        valori = {}
-        for el in radacina.iter():
-            nume = el.tag.rsplit('}', 1)[-1]  # scoate namespace-ul Clark {uri}Nume
-            if nume in CAMPURI_DATA_XMP and el.text and nume not in valori:
-                valori[nume] = el.text
-        for camp in CAMPURI_DATA_XMP:
-            if camp in valori:
-                try:
-                    return datetime.fromisoformat(valori[camp].replace('Z', '+00:00'))
-                except ValueError:
-                    continue
+    brut = pachet_xmp(img)
+    if not brut:
+        return None
+    try:
+        radacina = ET.fromstring(brut.strip(b"\x00 \r\n\t"))
+    except ET.ParseError:
+        return None
+    valori = {}
+    for el in radacina.iter():
+        # Aceeasi data poate fi element (<xmp:CreateDate>...) sau atribut
+        # (<rdf:Description xmp:CreateDate="...">), dupa unealta care a scris-o
+        for nume, text in [(el.tag, el.text), *el.attrib.items()]:
+            nume = nume.rsplit('}', 1)[-1]  # scoate namespace-ul Clark {uri}Nume
+            if nume in CAMPURI_DATA_XMP and citeste_data(text):
+                valori.setdefault(nume, citeste_data(text))
+    return next((valori[c] for c in CAMPURI_DATA_XMP if c in valori), None)
+
+# AAAALLZZ sau AAAA-LL-ZZ (si cu _ . spatiu), optional urmat lipit de ora HHMMSS:
+# IMG-20240315-WA0001, PXL_20240315_101112, "WhatsApp Image 2024-03-15 at 10.11".
+# Nu si ca bucata dintr-un numar mai lung (id-uri).
+DATA_IN_NUME = re.compile(
+    r"(?<!\d)((?:19|20)\d\d)([-_. ]?)(\d\d)\2(\d\d)(?=\D|$|\d{6}(?!\d))")
+
+def data_din_nume(nume):
+    for m in DATA_IN_NUME.finditer(nume):
+        try: data = datetime(int(m[1]), int(m[3]), int(m[4]))
+        except ValueError: continue  # ex. luna 13 — nu e o data
+        if data <= datetime.now():
+            return data
     return None
 
 def obtine_data_creare(cale):
     # Intoarce (data, incerta). incerta=True doar cand extensia e un tip de
-    # imagine pentru care AM incercat EXIF/XMP si n-am gasit nimic — pentru
+    # imagine pentru care AM incercat EXIF/XMP/nume si n-am gasit nimic — pentru
     # orice alt tip de fisier (video, pdf, etc.) nu s-a incercat niciodata
     # altceva decat data fisierului, deci nu e nimic "incert" de semnalat.
     ext = os.path.splitext(cale)[1].lower().lstrip('.')
     incerta = False
     if ext in EXTENSII_EXIF:
-        d = data_exif(cale)
+        d = data_exif(cale) or data_din_nume(os.path.splitext(os.path.basename(cale))[0])
         if d:
             return d, False
         incerta = True
@@ -489,7 +530,7 @@ def organizeaza(cfg, progress_cb, stop_event=None):
                     shutil.copy2(cale, cale_dest)
                 if omit_dup and h is not None: hashuri[h] = cale_dest
             status = "dry-run" if dry_run else actiune.lower()
-            motiv  = "fără dată EXIF/XMP" if fara_meta else ""
+            motiv  = "fără dată în EXIF, XMP sau nume" if fara_meta else ""
             inregistreaza(entry, status, "procesat", dest=dest_rel, motiv=motiv)
             if fara_meta:
                 stats["fara_metadata"] += 1
@@ -910,7 +951,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="switch-row" id="separa-fara-data-row">
         <div>
           <div class="switch-label">Separă fișierele fără dată sigură</div>
-          <div class="switch-sub">pozele fără EXIF/XMP merg în fara_metadata/ în loc să fie datate după fișier</div>
+          <div class="switch-sub">pozele fără dată în EXIF, XMP sau nume merg în fara_metadata/ în loc să fie datate după fișier</div>
         </div>
         <label class="switch"><input type="checkbox" id="separa_fara_data"><span class="slider"></span></label>
       </div>
@@ -1320,10 +1361,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, 'text/plain', b'Host invalid'); return
         path = urlparse(self.path).path
         if path == '/':
-            nota_pil = '' if PIL_DISPONIBIL else (
-                ' &middot; <span style="color:var(--yellow)">EXIF indisponibil — '
-                'pozele se sortează după data fișierului (pip install pillow)</span>'
-            )
+            lipsa = ''
+            if not PIL_DISPONIBIL:
+                lipsa = ('EXIF indisponibil — pozele se sortează după data din nume '
+                         'sau a fișierului (pip install pillow)')
+            elif not HEIF_DISPONIBIL:
+                lipsa = 'fără EXIF din poze HEIC/iPhone (pip install pillow-heif)'
+            nota_pil = lipsa and f' &middot; <span style="color:var(--yellow)">{lipsa}</span>'
             pagina = HTML.replace('__TOKEN__', TOKEN).replace('__PIL_NOTA__', nota_pil)
             self._send(200, 'text/html; charset=utf-8', pagina.encode())
         elif path == '/progress':

@@ -169,6 +169,79 @@ class TestStructura(Baza):
         self.assertEqual(self.arbore(self.s), ["gol/"])
 
 
+class TestDataDinNume(Baza):
+    def test_nume_recunoscute(self):
+        for nume in ("IMG-20240315-WA0001", "PXL_20240315_101112345", "IMG_20240315_101112",
+                     "20240315101112", "Screenshot_2024-03-15-10-11-12", "2024.03.15 munte",
+                     "WhatsApp Image 2024-03-15 at 10.11.12", "x_20241399_20240315"):
+            self.assertEqual(F.data_din_nume(nume), F.datetime(2024, 3, 15), nume)
+
+    def test_nume_care_nu_sunt_date(self):
+        for nume in ("IMG_1234", "DSC20240", "120240315", "202403151", "20241315", "20240230",
+                     "20990101", "18500101", "2024-0315", "poza 2024"):
+            self.assertIsNone(F.data_din_nume(nume), nume)
+
+    def test_folosita_doar_la_poze_si_marcheaza_data_sigura(self):
+        self.scrie("IMG-20200315-WA1.jpg"); self.scrie("IMG_1.jpg"); self.scrie("f_20200315.pdf")
+        r = self.ruleaza(separa_fara_data=True)
+        dest = {e["fisier"]: e["dest"].replace(os.sep, "/") for e in r["log"]}
+        self.assertTrue(dest["IMG-20200315-WA1.jpg"].startswith("jpg/2020/03-"))
+        self.assertTrue(dest["IMG_1.jpg"].startswith(F.FOLDER_FARA_METADATA))
+        self.assertFalse(dest["f_20200315.pdf"].startswith("pdf/2020"))
+
+
+@unittest.skipUnless(F.PIL_DISPONIBIL, "Pillow neinstalat")
+class TestMetadatePoze(Baza):
+    ELEMENT = '<rdf:Description xmlns:x1="u"><x1:CreateDate>{}</x1:CreateDate></rdf:Description>'
+    ATRIBUT = '<rdf:Description xmlns:x1="u" x1:CreateDate="{}"/>'
+    FORMATE = ["jpg", "png", "webp", "tiff"] + (["heic"] if F.HEIF_DISPONIBIL else [])
+
+    def poza(self, nume, xmp=None, original=None, modificat=None):
+        from PIL import Image, PngImagePlugin
+        kw = {}
+        if xmp:
+            xmp = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf='
+                   '"http://www.w3.org/1999/02/22-rdf-syntax-ns#">' + xmp + '</rdf:RDF></x:xmpmeta>')
+            if nume.endswith("png"):
+                kw["pnginfo"] = PngImagePlugin.PngInfo()
+                kw["pnginfo"].add_itxt("XML:com.adobe.xmp", xmp)
+            elif nume.endswith("tiff"): kw["tiffinfo"] = {700: xmp.encode()}
+            else:                       kw["xmp"] = xmp.encode()
+        if original or modificat:
+            kw["exif"] = exif = Image.Exif()
+            if modificat: exif[F.TAG_DATETIME] = modificat
+            if original:  exif.get_ifd(F.EXIF_SUBIFD)[F.TAG_DATETIME_ORIGINAL] = original
+        cale = os.path.join(self.s, nume)
+        Image.new("RGB", (64, 64)).save(cale, **kw)
+        return cale
+
+    def verifica(self, cale, *asteptat):
+        data, incerta = F.obtine_data_creare(cale)
+        self.assertEqual(((data.year, data.month, data.day), incerta), (asteptat, False), cale)
+
+    def test_xmp_in_toate_formatele(self):
+        for ext in self.FORMATE:
+            for forma in (self.ELEMENT, self.ATRIBUT):
+                with self.subTest(ext=ext, forma=forma):
+                    self.verifica(self.poza("a." + ext, forma.format("2015-05-06T10:00:00Z")), 2015, 5, 6)
+
+    def test_exif_in_formate(self):
+        for ext in self.FORMATE:
+            if ext == "tiff": continue  # Pillow nu scrie sub-IFD-ul Exif asa la TIFF
+            with self.subTest(ext=ext):
+                self.verifica(self.poza("IMG_20200101." + ext, original="2014:02:03 10:00:00",
+                                        modificat="2022:01:01 00:00:00"), 2014, 2, 3)
+
+    def test_data_invalida_trece_la_sursa_urmatoare(self):
+        zero = "0000:00:00 00:00:00"
+        self.verifica(self.poza("a.jpg", original=zero, modificat="2013:01:02 00:00:00"), 2013, 1, 2)
+        self.verifica(self.poza("b.jpg", self.ATRIBUT.format("2015-05"), zero), 2015, 5, 1)
+        self.verifica(self.poza("IMG_20200304.jpg", self.ATRIBUT.format("aiurea"), zero), 2020, 3, 4)
+
+    def test_fara_nicio_data_e_incerta(self):
+        self.assertTrue(F.obtine_data_creare(self.poza("a.jpg"))[1])
+
+
 class TestGit(Baza):
     def repo(self, rel, bare=False):
         baza = rel if bare else rel + "/.git"
