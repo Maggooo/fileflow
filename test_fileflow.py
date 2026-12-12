@@ -695,10 +695,28 @@ class TestServer(Baza):
 
     def test_token_si_host(self):
         fals = {"X-FileFlow-Token": "x"}
-        for ruta, date in (("/scaneaza?sursa=/", None), ("/jurnale", None),
+        for ruta, date in (("/scaneaza?sursa=/", None), ("/jurnale", None), ("/foldere?cale=/", None),
                            ("/start", {}), ("/undo", {}), ("/stop", {})):
             self.assertEqual(self.cere(ruta, date, **fals)[0], 403, ruta)
         self.assertEqual(self.cere("/", Host="rau.example")[0], 403)
+
+    def test_navigator_de_foldere(self):
+        def foldere(cale):
+            cod, corp = self.cere("/foldere?" + urllib.parse.urlencode({"cale": cale}))
+            self.assertEqual(cod, 200, corp)
+            return json.loads(corp)
+        for f in ("b & c", "Ăla", "a", ".ascuns"): os.makedirs(os.path.join(self.s, f))
+        self.scrie("fisier.txt")
+        d = foldere(self.s)
+        self.assertEqual((d["cale"], d["parinte"]), (self.s, self.tmp))
+        self.assertEqual([f["nume"] for f in d["foldere"]], ["a", "b & c", "Ăla"])
+        self.assertEqual(foldere(d["foldere"][1]["cale"])["cale"], os.path.join(self.s, "b & c"))
+        # destinatie care nu exista inca, si nimic scris: folderul personal
+        self.assertEqual(foldere(os.path.join(self.s, "nu", "exista"))["cale"], self.s)
+        for cale in ("", "~"): self.assertEqual(foldere(cale)["cale"], self.home)
+        self.assertIsNone(foldere(os.path.abspath(os.sep))["parinte"])
+        with mock.patch("os.scandir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.cere("/foldere?cale=/")[0], 400)
 
     def test_flux_complet(self):
         self.scrie("a.txt")

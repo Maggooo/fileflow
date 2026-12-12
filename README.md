@@ -62,6 +62,7 @@ Source/                  Destination/
 ## Features
 
 - **Modern web UI** — opens automatically in your browser, no installation needed
+- **Folder picker** — browse to the source and destination folders with the mouse, with shortcuts to USB sticks and other drives, or type the paths
 - **Copy or move** — choose what happens to the originals
 - **Multiple sources** — organize several folders (e.g. Pictures, Downloads and a USB stick) into one destination in a single run, with duplicates detected across all of them. Sources can't overlap; in folder-structure mode each one keeps its own folder, and each one can be undone separately
 - **Three organizing modes** — sort by extension/year/month, by year/month only, or mirror the source folder structure exactly (empty folders included, optionally with the source folder itself), with no reorganizing
@@ -118,11 +119,12 @@ Press `Ctrl+C` in the terminal.
 
 ## How it works
 
-FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes seven endpoints:
+FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, serves the entire web UI as inline HTML/CSS/JS, and exposes eight endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | Serves the web interface |
+| `/foldere` | GET | Lists the subfolders of a folder, for the folder picker (requires token) |
 | `/scaneaza` | GET | Scans the source folders (repeat the `sursa` parameter for several) and returns a count of files per extension plus the number of unreadable folders and of HEIC photos whose date can't be read (requires token) |
 | `/start` | POST | Receives config and starts organizing in a background thread (requires token) |
 | `/stop` | POST | Requests cancellation of the running job (requires token) |
@@ -130,7 +132,7 @@ FileFlow spins up a minimal HTTP server using Python's built-in `http.server`, s
 | `/jurnale` | GET | Lists the 10 most recent runs that can still be undone (requires token) |
 | `/undo` | POST | Receives a run id from `/jurnale` and moves its files back in a background thread (requires token) |
 
-The UI polls `/progress` every 400ms until the job is complete. State-changing or path-disclosing requests (`/start`, `/stop`, `/undo`, `/scaneaza`, `/jurnale`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
+The UI polls `/progress` every 400ms until the job is complete. State-changing or path-disclosing requests (`/start`, `/stop`, `/undo`, `/scaneaza`, `/foldere`, `/jurnale`) are protected by a random per-run token (`X-FileFlow-Token` header) generated at startup, so only the page served by that instance can trigger them. The server also validates the `Host` header (blocking DNS-rebinding attacks) and sends strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`); the page makes no external requests at all.
 
 If [Pillow](https://pypi.org/project/Pillow/) is installed, FileFlow reads the EXIF `DateTimeOriginal` tag for more accurate photo dates, falling back to an embedded XMP capture date when EXIF has none. EXIF `DateTime` (last modified) and XMP `DateAcquired` (import date) are treated as weak dates. HEIC photos (the iPhone default) additionally need [pillow-heif](https://pypi.org/project/pillow-heif/). If no metadata date is found, a date in the photo's file name is used (`IMG-20240315-WA0001.jpg`, `Screenshot_2024-03-15...`, `15-03-2024`, `FB_IMG_1584267000000`; ambiguous ones like `03-04-2024` are ignored), then one in the name of a folder inside the source, and only then the file timestamp. For videos, the recording date stored inside MP4/MOV/M4V/3GP files is read without any library; if it contradicts the file name, the older date is used. Both libraries are optional enhancements — the core tool still has zero required dependencies.
 

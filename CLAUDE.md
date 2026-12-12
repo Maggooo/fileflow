@@ -38,7 +38,7 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
 - **`HTML`** — the entire frontend (HTML/CSS/JS) as one triple-quoted string,
   served inline by the server. There is no separate static file or build step.
 - **`Handler`** (`http.server.BaseHTTPRequestHandler` subclass) — routes
-  `/`, `/scaneaza`, `/start`, `/stop`, `/progress`, `/jurnale`, `/undo`. See README.md's "How it
+  `/`, `/foldere`, `/scaneaza`, `/start`, `/stop`, `/progress`, `/jurnale`, `/undo`. See README.md's "How it
   works" section for the endpoint table.
 - **`state`** — a single global dict shared between request threads and
   the background worker thread spawned per `/start` or `/undo` call. The server is a
@@ -57,7 +57,7 @@ besides the tests in [test_fileflow.py](test_fileflow.py):
 - **Token auth**: `TOKEN = secrets.token_hex(16)` is generated once at process
   start and required (via `X-FileFlow-Token` header, checked with
   `secrets.compare_digest`) on state-changing/disclosing routes (`/start`,
-  `/stop`, `/undo`, `/scaneaza`, `/jurnale`). New routes that read from the filesystem or trigger
+  `/stop`, `/undo`, `/scaneaza`, `/foldere`, `/jurnale`). New routes that read from the filesystem or trigger
   actions should be protected the same way; `/` and `/progress` are
   intentionally open since they don't accept attacker-controlled paths.
   All routes also validate the `Host` header (anti DNS-rebinding), and

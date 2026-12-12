@@ -4,7 +4,7 @@ Organizator de Fisiere — interfata web moderna, zero dependinte externe.
 Ruleaza: python3 fileflow.py
 """
 
-import os, re, shutil, hashlib, json, threading, webbrowser, secrets, struct
+import glob, os, re, shutil, hashlib, json, threading, webbrowser, secrets, struct
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from collections import Counter
@@ -753,6 +753,38 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             "oprit": oprit, "dir_inaccesibile": dir_inaccesibile,
             "nr_surse": len(surse), "heic_necitite": heic_necitite}
 
+def unitati():
+    """Locurile in care apar stick-urile, discurile externe si partitiile."""
+    if os.name == "nt":
+        return [f"{litera}:\\" for litera in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{litera}:\\")]
+    # fara isdir: pe un NAS deconectat ar bloca toata lista
+    return sorted(c for tipar in ("/media/*/*", "/run/media/*/*", "/mnt/*", "/Volumes/*")
+                  for c in glob.glob(tipar))
+
+def listeaza_foldere(cale):
+    """Continutul navigatorului de foldere. Ridica OSError daca nu se poate citi."""
+    acasa = os.path.expanduser("~")
+    cale  = os.path.abspath(os.path.expanduser(cale)) if cale else acasa
+    # destinatia scrisa poate sa nu existe inca — pornim de la ce exista din ea
+    while not os.path.isdir(cale):
+        parinte = os.path.dirname(cale)
+        if parinte == cale: cale = acasa; break
+        cale = parinte
+    foldere = []
+    with os.scandir(cale) as intrari:
+        for e in intrari:
+            try:
+                if not e.name.startswith(".") and e.is_dir(): foldere.append(e.name)
+            except OSError: pass  # un link rupt nu ascunde restul listei
+    parinte = os.path.dirname(cale)
+    return {
+        "cale":    cale,
+        "parinte": parinte if parinte != cale else None,
+        "foldere": [{"nume": n, "cale": os.path.join(cale, n)} for n in sorted(foldere, key=str.lower)],
+        "scurtaturi": [{"nume": "Acasă", "cale": acasa}]
+                      + [{"nume": os.path.basename(u) or u, "cale": u} for u in unitati()],
+    }
+
 def e_in(cale, folder):
     """cale e chiar folder sau in interiorul lui (ambele trecute prin realpath)."""
     # join(..., '') adauga separatorul o singura data, corect si pentru "/"
@@ -1038,6 +1070,26 @@ HTML = r"""<!DOCTYPE html>
   }
   .btn-back:hover { border-color: var(--accent); color: var(--accent); }
 
+  .rand-cale { display: flex; gap: 8px; }
+  .rand-cale + .rand-cale { margin-top: 8px; }
+  .rand-cale .btn-back { margin: 0; flex-shrink: 0; }
+
+  #navigator {
+    margin: auto; width: min(560px, calc(100vw - 32px)); padding: 24px; border-radius: 14px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+  }
+  #navigator::backdrop { background: rgba(0,0,0,.6); }
+  #nav-scurtaturi { display: flex; flex-wrap: wrap; gap: 6px; }
+  #nav-cale { margin: 12px 0 8px; font-family: var(--font-mono); font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+  #nav-lista { height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; margin-bottom: 10px; }
+  #nav-scurtaturi button, #nav-lista button {
+    padding: 7px 10px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+    color: var(--text); font-family: var(--font-mono); font-size: 12px; text-align: left; cursor: pointer;
+  }
+  #nav-scurtaturi button { border-color: var(--border); }
+  #nav-lista button { display: block; width: 100%; overflow-wrap: anywhere; }
+  #nav-scurtaturi button:hover, #nav-lista button:hover { background: rgba(124,106,247,.15); }
+
   .toast {
     position: fixed; bottom: 20px; right: 20px;
     background: var(--surface); border: 1px solid var(--border);
@@ -1071,12 +1123,20 @@ HTML = r"""<!DOCTYPE html>
       <div class="card-title">01 — Căi</div>
       <div class="field">
         <label>Sursă</label>
-        <div id="surse"><input type="text" class="sursa" placeholder="/home/user/Downloads"></div>
+        <div id="surse">
+          <div class="rand-cale">
+            <input type="text" class="sursa" placeholder="/home/user/Downloads">
+            <button type="button" class="btn-back" onclick="alegeFolder(this)">Alege…</button>
+          </div>
+        </div>
         <button type="button" class="btn-back" style="margin-top:8px" onclick="adaugaSursa()">+ Adaugă sursă</button>
       </div>
       <div class="field">
         <label>Destinație</label>
-        <input type="text" id="destinatie" placeholder="/home/user/Organizat">
+        <div class="rand-cale">
+          <input type="text" id="destinatie" placeholder="/home/user/Organizat">
+          <button type="button" class="btn-back" onclick="alegeFolder(this)">Alege…</button>
+        </div>
       </div>
     </div>
 
@@ -1231,6 +1291,19 @@ HTML = r"""<!DOCTYPE html>
 </div>
 <div class="toast" id="toast"></div>
 
+<!-- NAVIGATOR DE FOLDERE -->
+<dialog id="navigator">
+  <div class="card-title">Alege folderul</div>
+  <div id="nav-scurtaturi"></div>
+  <div id="nav-cale"></div>
+  <div id="nav-lista"></div>
+  <input type="text" id="nav-nou" placeholder="Folder nou aici (opțional)">
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+    <button type="button" class="btn-back" style="margin:0" onclick="navigator_.close()">Renunță</button>
+    <button type="button" class="toggle-btn active" onclick="confirmaFolder()">Alege acest folder</button>
+  </div>
+</dialog>
+
 <script>
   const TOKEN = '__TOKEN__';
 
@@ -1272,11 +1345,54 @@ HTML = r"""<!DOCTYPE html>
 
   function adaugaSursa() {
     const rand = document.createElement('div');
-    rand.style.cssText = 'display:flex;gap:8px;margin-top:8px';
+    rand.className = 'rand-cale';
     rand.innerHTML = '<input type="text" class="sursa" placeholder="/media/user/stick">' +
-      '<button type="button" class="btn-back" style="margin:0" title="Scoate sursa" onclick="this.parentElement.remove()">✕</button>';
+      '<button type="button" class="btn-back" onclick="alegeFolder(this)">Alege…</button>' +
+      '<button type="button" class="btn-back" title="Scoate sursa" onclick="this.parentElement.remove()">✕</button>';
     document.getElementById('surse').appendChild(rand);
     rand.firstChild.focus();
+  }
+
+  const navigator_ = document.getElementById('navigator');
+  let navCamp = null, navCale = '';  // campul de completat si folderul afisat
+
+  async function alegeFolder(btn) {
+    navCamp = btn.parentElement.querySelector('input');
+    // o sursa trebuie sa existe deja; destinatia poate fi un folder nou
+    const nou = document.getElementById('nav-nou');
+    nou.value = '';
+    nou.style.display = navCamp.id === 'destinatie' ? '' : 'none';
+    if (await deschideFolder(navCamp.value.trim())) navigator_.showModal();
+  }
+
+  async function deschideFolder(cale) {
+    try {
+      const r = await fetch('/foldere?cale=' + encodeURIComponent(cale), {headers: {'X-FileFlow-Token': TOKEN}});
+      if (!r.ok) throw new Error(await r.text());
+      const d = await r.json();
+      const buton = (f, text) =>
+        `<button type="button" data-cale="${esc(f.cale)}" onclick="deschideFolder(this.dataset.cale)">${esc(text)}</button>`;
+      navCale = d.cale;
+      document.getElementById('nav-cale').textContent = d.cale;
+      document.getElementById('nav-scurtaturi').innerHTML = d.scurtaturi.map(s => buton(s, s.nume)).join('');
+      const lista = document.getElementById('nav-lista');
+      lista.innerHTML = (d.parinte ? buton({cale: d.parinte}, '↑ Folderul de deasupra') : '') +
+        (d.foldere.map(f => buton(f, '📁 ' + f.nume)).join('') || '<div class="switch-sub">Niciun subfolder aici.</div>');
+      lista.scrollTop = 0;
+      return true;
+    } catch(e) {
+      // un dialog modal acopera toast-ul, deci eroarea apare in el cand e deschis
+      if (navigator_.open) document.getElementById('nav-cale').textContent = `${navCale} — ✕ ${e.message}`;
+      else toast(e.message, 'err');
+      return false;
+    }
+  }
+
+  function confirmaFolder() {
+    const nou = document.getElementById('nav-nou').value.trim();
+    const sep = navCale.includes('\\') ? '\\' : '/';
+    navCamp.value = nou ? navCale + (navCale.endsWith(sep) ? '' : sep) + nou : navCale;
+    navigator_.close();
   }
 
   function citesteSurse() {
@@ -1631,6 +1747,16 @@ class Handler(BaseHTTPRequestHandler):
                 "dir_inaccesibile": dir_inaccesibile,
                 "heic_necitite": 0 if HEIF_DISPONIBIL else sum(contor[e] for e in EXTENSII_HEIC),
             }
+            self._send(200, 'application/json', json.dumps(rezultat).encode())
+        elif path == '/foldere':
+            if not self._token_valid():
+                self._send(403, 'text/plain', b'Token invalid'); return
+            cale = parse_qs(urlparse(self.path).query).get('cale', [''])[0]
+            try:
+                rezultat = listeaza_foldere(cale)
+            except (OSError, ValueError) as e:
+                motiv = getattr(e, 'strerror', None) or e
+                self._send(400, 'text/plain', f'Folderul nu poate fi citit: {motiv}'.encode()); return
             self._send(200, 'application/json', json.dumps(rezultat).encode())
         elif path == '/jurnale':
             if not self._token_valid():
