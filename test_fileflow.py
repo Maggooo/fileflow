@@ -169,6 +169,62 @@ class TestStructura(Baza):
         self.assertEqual(self.arbore(self.s), ["gol/"])
 
 
+class TestGit(Baza):
+    def repo(self, rel, bare=False):
+        baza = rel if bare else rel + "/.git"
+        self.scrie(baza + "/HEAD", b"ref: refs/heads/main\n")
+        self.scrie(baza + "/config")
+        for gol in ("objects/info", "refs/heads", "refs/tags"):
+            os.makedirs(os.path.join(self.s, baza, gol))
+        if not bare: self.scrie(rel + "/src/main.py")
+
+    def test_mod_ext_lasa_repo_ul_intreg(self):
+        self.repo("cod/p"); self.repo("b.git", bare=True)
+        self.scrie("wt/.git"); self.scrie("wt/x/y.py")  # worktree/submodul
+        ramase = self.arbore(self.s)
+        self.scrie("poza.jpg"); self.scrie("cod/nota.txt")
+        os.makedirs(os.path.join(self.s, "gol"))
+        for metoda in "cm":
+            for sursa in (self.s, self.s + os.sep):
+                kw = dict(metoda=metoda, sursa=sursa, sterge_mici=False)
+                dry, real = self.ruleaza(dry_run=True, **kw), self.ruleaza(**kw)
+                for r in (dry, real):
+                    omise = {e["fisier"]: e["motiv"] for e in r["log"] if e["status"] == "omis-git"}
+                    self.assertEqual(set(omise), {"p/", "b.git/", "wt/"})
+                    self.assertIn("3 fișiere", omise["p/"])
+                self.assertFalse([x for x in self.fisiere(self.d) if not x.startswith(("jpg/", "txt/"))])
+        self.assertEqual(self.arbore(self.s), ramase)
+
+    def test_sursa_insasi_e_repo(self):
+        self.repo("."); inainte = self.arbore(self.s)
+        for sursa in (self.s, self.s + os.sep):
+            self.assertEqual(self.ruleaza(metoda="m", sursa=sursa)["stats"]["procesat"], 0)
+        self.assertEqual(self.arbore(self.s), inainte)
+
+    def test_fisierele_mici_din_repo_nu_se_sterg(self):
+        for mod in ("ext", "structura"):
+            with self.subTest(mod=mod):
+                shutil.rmtree(self.s); os.makedirs(self.s)
+                self.repo("p"); inainte = self.arbore(self.s)
+                self.scrie("mic.txt")
+                r = self.ruleaza(sterge_mici=True, mod_organizare=mod)
+                self.assertEqual(r["stats"]["sters"], 1)
+                self.assertEqual(self.arbore(self.s), inainte)
+
+    def test_structura_muta_repo_ul_intreg(self):
+        self.repo("p"); inainte = self.arbore(self.s)
+        self.ruleaza(metoda="m", mod_organizare="structura")
+        self.assertEqual((self.arbore(self.d), self.arbore(self.s)), (inainte, []))
+
+    @unittest.skipUnless(shutil.which("git"), "git neinstalat")
+    def test_git_real_inca_functioneaza(self):
+        p = os.path.join(self.s, "p")
+        subprocess.run(["git", "init", "-q", p], check=True)
+        self.ruleaza(metoda="m", sterge_mici=True)
+        r = subprocess.run(["git", "-C", p, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
+        self.assertEqual(os.path.realpath(r.stdout.strip()), os.path.join(p, ".git"), r.stderr)
+
+
 class TestDuplicate(Baza):
     def test_in_sursa(self):
         self.scrie("a.txt", b"1"); self.scrie("z/b.txt", b"1"); self.scrie("c.txt", b"2")

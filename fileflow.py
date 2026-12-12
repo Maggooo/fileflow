@@ -125,8 +125,15 @@ def rezolva_conflict(cale, ocupate=None):
     while os.path.exists(f"{baza}_{i}{ext}") or f"{baza}_{i}{ext}" in ocupate: i += 1
     return f"{baza}_{i}{ext}"
 
+def e_repo_git(nume):
+    # .git e folder la repo-uri obisnuite, fisier la submodule/worktree;
+    # un repo "bare" n-are .git, ci direct continutul lui
+    return ".git" in nume or {"HEAD", "objects", "refs"} <= nume
+
 def colecteaza_fisiere(src):
+    """Intoarce (fisiere, nr. foldere inaccesibile, {folder: radacina repo-ului git})."""
     out = []
+    dir_repo = {}
     inaccesibile = 0
     def _eroare_acces(_e):
         nonlocal inaccesibile
@@ -134,9 +141,14 @@ def colecteaza_fisiere(src):
     for r, dirs, fs in os.walk(src, onerror=_eroare_acces):
         # FOLDER_STARE: cu sursa = home, jurnalul activ s-ar muta pe sine
         dirs[:] = [d for d in dirs if d not in (FOLDER_BACKUP, FOLDER_STARE)]
+        # aceeasi forma ca dirname(fisier), chiar daca sursa se termina cu "/"
+        folder  = os.path.dirname(os.path.join(r, ''))
+        parinte = os.path.dirname(folder)
+        if parinte in dir_repo:               dir_repo[folder] = dir_repo[parinte]
+        elif e_repo_git({*dirs, *fs}):        dir_repo[folder] = folder
         for f in fs:
             out.append(os.path.join(r, f))
-    return out, inaccesibile
+    return out, inaccesibile, dir_repo
 
 def foldere_goale(src):
     out = []
@@ -329,7 +341,12 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     separa_fara_data = cfg.get("separa_fara_data", False)
     baza_dest      = baza_structura(src, dest, cfg.get("include_sursa", False))
 
-    fisiere, dir_inaccesibile = colecteaza_fisiere(src)
+    fisiere, dir_inaccesibile, dir_repo = colecteaza_fisiere(src)
+    # Sortarea pe extensii ar imprastia un repo git — acolo ramane intreg pe loc
+    repouri = Counter()
+    if mod_organizare == "ext" and dir_repo:
+        repouri = Counter(dir_repo[d] for d in map(os.path.dirname, fisiere) if d in dir_repo)
+        fisiere = [c for c in fisiere if os.path.dirname(c) not in dir_repo]
     # inainte de mutare, ca dry-run-ul sa vada exact aceleasi foldere
     goale = foldere_goale(src) if mod_organizare == "structura" else []
     total   = len(fisiere)
@@ -354,6 +371,11 @@ def organizeaza(cfg, progress_cb, stop_event=None):
         entry.update(status=status, **kw)
         log.append(entry)
         if stat_key: stats[stat_key] += 1
+
+    for radacina, nr in repouri.items():
+        inregistreaza({"fisier": os.path.basename(radacina) + "/", "dest": "", "marime": ""},
+                      "omis-git", None,
+                      motiv=f"repo git ({nr} fișiere), lăsat pe loc — se mută doar cu structura păstrată")
 
     for idx, cale in enumerate(fisiere):
         if stop_event is not None and stop_event.is_set():
@@ -392,7 +414,9 @@ def organizeaza(cfg, progress_cb, stop_event=None):
             continue
 
         # 2. Stergere fisiere mici
-        if sterge_mici and marime_kb < limita_kb and not e_link:
+        # (nu si din repo-uri git: aproape tot codul e sub limita)
+        if sterge_mici and marime_kb < limita_kb and not e_link \
+                and os.path.dirname(cale) not in dir_repo:
             if not dry_run:
                 try:
                     # backup esuat => exceptie => originalul nu se mai sterge
@@ -501,6 +525,8 @@ def organizeaza(cfg, progress_cb, stop_event=None):
     if metoda == "m" and not dry_run and not oprit:
         for r, _, _ in os.walk(src, topdown=False):
             if r == src or r in nereproduse: continue
+            # fara refs/ si objects/, chiar goale, git nu mai recunoaste repo-ul
+            if mod_organizare == "ext" and r in dir_repo: continue
             try:
                 os.rmdir(r)
                 jurnal.adauga("folder", r)
@@ -1163,7 +1189,7 @@ HTML = r"""<!DOCTYPE html>
       'refacut': ['b-ok','Refăcut'], 'folder': ['b-ok','Folder'],
       'sters': ['b-st','Șters'], 'backup+sters': ['b-st','Backup+Șters'],
       'duplicat': ['b-dup','Duplicat'], 'omis-ext': ['b-dup','Omis ext.'],
-      'omis-link': ['b-dup','Omis link'],
+      'omis-link': ['b-dup','Omis link'], 'omis-git': ['b-dup','Omis git'],
       'dry-run': ['b-dry','Dry-run'], 'eroare': ['b-err','Eroare'],
     };
     const [cls, lbl] = m[status] || ['b-dup', esc(status)];
@@ -1316,7 +1342,7 @@ class Handler(BaseHTTPRequestHandler):
             sursa = os.path.expanduser(parse_qs(urlparse(self.path).query).get('sursa', [''])[0])
             if not os.path.isdir(sursa):
                 self._send(400, 'text/plain', f'Sursa nu exista: {sursa}'.encode()); return
-            fisiere, dir_inaccesibile = colecteaza_fisiere(sursa)
+            fisiere, dir_inaccesibile, _ = colecteaza_fisiere(sursa)
             contor = Counter()
             for cale in fisiere:
                 ext = os.path.splitext(cale)[1].lower().lstrip('.') or 'fara_extensie'

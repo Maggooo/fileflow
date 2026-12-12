@@ -62,6 +62,7 @@ Source/                  Destination/
 - **Live progress bar** — real-time updates as files are processed, with a Stop button to cancel a running job
 - **Access warnings** — unreadable folders are counted and reported instead of being skipped silently
 - **Separate untrustworthy dates** — photos with no EXIF or XMP date go into `fara_metadata/<ext>` instead of being silently sorted by file modification time, which often reflects a copy/download date rather than the actual photo date
+- **Git repositories stay intact** — extension/year/month mode leaves any folder containing a git repo in place instead of scattering its files (use folder-structure mode to move one), and "delete small files" never touches files inside a repo
 - **Undo** — every move or delete is journaled to `~/.fileflow/jurnale/` before it happens, so a run can be reverted from the UI, even after a restart or crash. Undo never overwrites existing files and can be resumed. Copies are not journaled (the originals are untouched), and small files deleted without backup cannot be recovered
 - **Interactive report** — filterable and sortable table of all operations performed
 - **Zero dependencies** — uses only the Python standard library
